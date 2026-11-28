@@ -278,10 +278,25 @@ struct VideoPlayerSurface: UIViewControllerRepresentable {
         // resolve, resuming at the death position; only then the
         // error screen. Start-phase failures keep the transport
         // ladders below — they never reach this (hasPlayed false).
+        // L-28 (1.22.27) exception: a debrid play (patientMode)
+        // dying before the first frame on a connect-class error
+        // takes the fresh-resolve rung straight from
+        // handleFailure, on this ladder's own backoff — the
+        // transport ladders below only swap HOW the same link
+        // is fetched, and the 2026-11-28 log shows that path
+        // ending at the error screen while the source itself
+        // was still alive (the owner's manual retries loaded
+        // and played). The rung re-pulls instead of giving up.
         var freshStreamProvider: (() async -> StreamInfo?)?
         private var hasPlayed = false
         private var recoveryAttempts = 0
         private var isRecovering = false
+        // L-28 (1.22.27): pre-frame auto-refetch state — see
+        // the gated branch in handleFailure(). Bounded: at most
+        // 3 fresh resolves per surface, on the recovery
+        // ladder's own backoff (2 s, then 5 s, then none).
+        private var refetchAttempts = 0
+        private var refetchInFlight = false
         private var lastRecoveryPosition = -1.0
         private var ladderPending = false
         private var materializedFileURL: URL?
@@ -421,6 +436,19 @@ struct VideoPlayerSurface: UIViewControllerRepresentable {
             guard let itemError = player?.currentItem?.error else { return nil }
             let error = itemError as NSError
             return "\(error.domain)#\(error.code)"
+        }
+
+        /// L-28 (1.22.27): connect-class deaths — the fetch
+        /// could not connect at all, or timed out before any
+        /// data (cannot-connect -1004, timed-out -1001): the
+        /// signature of a congested/refusing edge in the
+        /// 2026-11-28 log, where the same source loaded fine
+        /// on manual retry. Deliberately NOT -1009 (the device
+        /// is offline — retrying cannot help) and NOT -1003
+        /// (DNS failure can be network-wide).
+        private var isConnectClassDeath: Bool {
+            guard let kind = lastErrorKind() else { return false }
+            return kind == "NSURLErrorDomain#-1004" || kind == "NSURLErrorDomain#-1001"
         }
 
         init(onProgress: @escaping (Double, Double) -> Void, onExit: @escaping (Double, Double) -> Void) {
@@ -656,6 +684,47 @@ struct VideoPlayerSurface: UIViewControllerRepresentable {
                 if let item = player?.currentItem { armStallTimer(for: item) }
                 return
             }
+            // L-28 (1.22.27): an auto-refetch is in flight —
+            // wait for it instead of walking ladders underneath
+            // it (the synthPending idiom above).
+            if refetchInFlight {
+                if let item = player?.currentItem { armStallTimer(for: item) }
+                return
+            }
+            // L-28 (1.22.27): debrid play, dead before the
+            // first frame, on a connect-class error — the
+            // 2026-11-28 TorBox deaths: the HLS fetch could not
+            // connect (edge congested/refusing under the
+            // owner's fast scrubbing), the ladders below only
+            // re-fetch the SAME link the same ways, and the old
+            // flow ended at the error screen even though the
+            // source was alive — the owner's manual retries
+            // loaded and played. So re-pull: a completely fresh
+            // resolve (which is what his manual re-tap did —
+            // each resolve mints a fresh link), on the recovery
+            // ladder's own backoff so a congested edge gets
+            // breathing room: 2 s before attempt 1, 5 s before
+            // attempt 2, none before attempt 3. Bounded to 3
+            // attempts; every other death keeps the ladders
+            // below exactly as before.
+            if patientMode, !hasPlayed, isConnectClassDeath {
+                if refetchAttempts < 3, freshStreamProvider != nil {
+                    refetchAttempts += 1
+                    refetchInFlight = true
+                    let attempt = refetchAttempts
+                    DiagLog.log("player-av", "auto-refetch attempt=\(attempt) host=\(sourceURL?.host ?? "?")")
+                    // Swift 6: single @MainActor task with the
+                    // ladder's own backoff shape (beginRecovery).
+                    Task { @MainActor [weak self] in
+                        if attempt < 3 {
+                            try? await Task.sleep(nanoseconds: attempt == 1 ? 2_000_000_000 : 5_000_000_000)
+                        }
+                        guard let self, self.refetchInFlight else { return }
+                        self.performFreshResolve()
+                    }
+                    return
+                }
+            }
             if synthStage == 1, let fileURL = synthFileURL {
                 synthStage = 2
                 swapItem(AVPlayerItem(url: fileURL))
@@ -747,17 +816,31 @@ struct VideoPlayerSurface: UIViewControllerRepresentable {
                 return
             }
             // Last rung: a completely fresh resolve of the episode.
-            guard let provider = freshStreamProvider else {
+            guard freshStreamProvider != nil else {
                 isRecovering = false
                 onGiveUp?(lastErrorText(), lastErrorKind())
                 return
             }
-            // Swift 6: single @MainActor task (see the recovery
-            // task above for why the nested shape is rejected).
+            performFreshResolve()
+        }
+
+        /// One completely fresh resolve + swap, shared by the
+        /// recovery ladder's last rung above and the L-28
+        /// auto-refetch branch in handleFailure(). Swift 6:
+        /// single @MainActor task (see the recovery task above
+        /// for why the nested shape is rejected).
+        private func performFreshResolve() {
+            guard let provider = freshStreamProvider else {
+                isRecovering = false
+                refetchInFlight = false
+                onGiveUp?(lastErrorText(), lastErrorKind())
+                return
+            }
             Task { @MainActor [weak self] in
                 let fresh = await provider()
                 guard let self else { return }
                 self.isRecovering = false
+                self.refetchInFlight = false
                 guard let fresh, let freshURL = fresh.streamURL, !fresh.useCompatEngine else {
                     self.onGiveUp?(self.lastErrorText(), self.lastErrorKind())
                     return
