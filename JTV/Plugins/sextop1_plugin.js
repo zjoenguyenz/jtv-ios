@@ -1,6 +1,6 @@
 // =============================================================================
 // Sextop1 v2.0.2 — rewritten 2026-11-14 for the site's new home
-// sextop1.farm (WordPress "top1tube" theme). The old vnsextop1.com
+// sextop1.gift (WordPress "top1tube" theme). The old vnsextop1.com
 // markup is gone entirely; this parser targets the new theme.
 // Playback: watch page carries a post id (.mb-screen data-id);
 // GET /wp-json/sextop1/player/?id=<postId>&server=<n> returns a
@@ -12,9 +12,9 @@ function getManifest() {
     return JSON.stringify({
         "id": "sextop1",
         "name": "Sextop1",
-        "version": "2.0.4",
-        "baseUrl": "https://sextop1.farm",
-        "iconUrl": "https://sextop1.farm/favicon.ico",
+        "version": "2.0.5",
+        "baseUrl": "https://sextop1.gift",
+        "iconUrl": "https://sextop1.gift/favicon.ico",
         "isEnabled": true,
         "isAdult": true,
         "type": "VIDEO",
@@ -54,7 +54,7 @@ function getFilterConfig() {
 // URL GENERATION
 // =============================================================================
 
-var ST1_BASE = "https://sextop1.farm";
+var ST1_BASE = "https://sextop1.gift";
 
 function getUrlList(slug, filtersJson) {
     var filters = JSON.parse(filtersJson || "{}");
