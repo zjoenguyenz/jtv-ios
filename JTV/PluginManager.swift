@@ -17,7 +17,15 @@ struct InstalledPlugin: Identifiable {
 /// the active-plugin selection.
 @MainActor
 final class PluginManager: ObservableObject {
-    static let defaultSourceURL = "https://raw.githubusercontent.com/zjoenguyenz/jtv-source/main/plugins.json"
+    static let defaultSourceURL = "http://wallydata.duckdns.org:8080/jtv-test/plugins.json"
+
+    /// GitHub mirror of the same feed — the automatic fallback tier
+    /// (Option C, bản chuẩn): when the server fetch of the default
+    /// source fails, syncAll retries once against this URL with the
+    /// unmodified syncSource and owns the result under the server
+    /// source's URL, so a dead server degrades to the pre-server
+    /// GitHub behaviour instead of the bundled floor alone.
+    static let githubFallbackSourceURL = "https://raw.githubusercontent.com/zjoenguyenz/jtv-source/main/plugins.json"
 
     static let adultPluginIds: Set<String> = [
         "missav", "123av", "avdbapi", "sextop1", "sextop2", "topxx",
@@ -341,18 +349,48 @@ final class PluginManager: ObservableObject {
                 anyChanged = anyChanged || synced.changed
                 authoritative[source.url] = synced.remoteIds
             } catch {
-                DiagLog.log("sync", "source failed host=\(URL(string: source.url)?.host ?? "?") error=\((error as NSError).domain)#\((error as NSError).code)")
-                if (error as? URLError)?.code == .badServerResponse {
-                    // 404/403 from the raw host — for the owner's own
-                    // repo this almost always means it is still private.
-                    errors.append("Chưa tải được danh sách nguồn — kho nguồn đang để riêng tư hoặc link chưa đúng. Các nguồn đã cài vẫn chạy bình thường.")
-                } else {
-                    errors.append(error.localizedDescription)
+                // Two-tier fallback (Option C, bản chuẩn): only the
+                // default source is server-primary. If its fetch
+                // failed, retry ONCE against the GitHub mirror with
+                // the unmodified syncSource; on success the result is
+                // merged under the server source's URL — entries the
+                // GitHub fetch freshly delivered (stamped with the
+                // GitHub URL) are re-stamped to source.url, entries
+                // carrying an older stamp pass through unchanged —
+                // and the GitHub id set becomes this source's
+                // authoritative set. If the fallback also throws,
+                // the ordinary failure path below runs unchanged.
+                var fallbackMerged = false
+                if source.url == Self.defaultSourceURL {
+                    DiagLog.log("sync", "fallback source=github")
+                    if let fb = try? await syncSource(urlString: Self.githubFallbackSourceURL) {
+                        let restamped = fb.plugins.map { plugin -> InstalledPlugin in
+                            guard plugin.sourceURL == Self.githubFallbackSourceURL else { return plugin }
+                            var owned = plugin
+                            owned.sourceURL = source.url
+                            return owned
+                        }
+                        newInstalled.append(contentsOf: restamped)
+                        newSources.append(PluginSource(url: source.url, pluginIds: restamped.map { $0.id }))
+                        anyChanged = anyChanged || fb.changed
+                        authoritative[source.url] = fb.remoteIds
+                        fallbackMerged = true
+                    }
                 }
-                // Keep previously installed plugins from this source.
-                let kept = installed.filter { $0.sourceURL == source.url }
-                newInstalled.append(contentsOf: kept)
-                newSources.append(source)
+                if !fallbackMerged {
+                    DiagLog.log("sync", "source failed host=\(URL(string: source.url)?.host ?? "?") error=\((error as NSError).domain)#\((error as NSError).code)")
+                    if (error as? URLError)?.code == .badServerResponse {
+                        // 404/403 from the raw host — for the owner's own
+                        // repo this almost always means it is still private.
+                        errors.append("Chưa tải được danh sách nguồn — kho nguồn đang để riêng tư hoặc link chưa đúng. Các nguồn đã cài vẫn chạy bình thường.")
+                    } else {
+                        errors.append(error.localizedDescription)
+                    }
+                    // Keep previously installed plugins from this source.
+                    let kept = installed.filter { $0.sourceURL == source.url }
+                    newInstalled.append(contentsOf: kept)
+                    newSources.append(source)
+                }
             }
         }
 

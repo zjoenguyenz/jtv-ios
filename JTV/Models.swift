@@ -817,7 +817,7 @@ enum ActorScope {
 enum FallbackCatalog {
     /// Plugins whose titles are indexed by a base catalogue code and whose
     /// failure can start a fallback. (Plan §2, RESEARCH-SOURCE-HEALTH.)
-    static let origins: Set<String> = ["missav", "123av", "njav", "avdbapi", "javguru"]
+    static let origins: Set<String> = ["missav", "123av", "njav", "avdbapi", "javguru", "javhd"]
     /// Plugins whose resolved playlist is pre-flighted (§3): their known
     /// failure mode is a playlist-level refusal. 123av is excluded — its
     /// failure is page-level transport, and its resolved streams come from
@@ -839,6 +839,17 @@ enum FallbackCatalog {
     /// without it every StreamHG candidate verdicts `.skipped` on
     /// its `.txt` suffix. jav.spa is excluded permanently
     /// (helvid-walled playback — RESEARCH-NJAV addendum).
+    /// JavHD joined `origins` + this table in 1.22.29 (L-31):
+    /// its titles carry the base code (10/10 sampled via title)
+    /// but its playback hosts stall past the fetch timeouts, so
+    /// a dead primary now borrows a sister source by exact code.
+    /// Origin-only admission: javhd is NOT a target (its outcome
+    /// is .embed, which a hop can never serve, and its slow
+    /// hosts would poison the shared hops budget) and NOT in
+    /// `preflightSet` (its success outcome returns as "played"
+    /// before pre-flight is consulted — membership would be
+    /// dead code, the same separation the javguru admission
+    /// kept between 1.22.21 and 1.22.22).
     static func targets(for origin: String) -> [String] {
         let base: [String]
         switch origin {
@@ -847,6 +858,7 @@ enum FallbackCatalog {
         case "njav":    base = ["123av", "missav", "avdbapi", "javguru"]
         case "avdbapi": base = ["123av", "missav", "njav", "javguru"]
         case "javguru": base = ["missav", "123av", "njav", "avdbapi"]
+        case "javhd":   base = ["missav", "123av", "njav", "avdbapi", "javguru"]
         default:        return []
         }
         // Source reputation (DESIGN §3.3 surface 1): the same
