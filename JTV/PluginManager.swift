@@ -17,7 +17,7 @@ struct InstalledPlugin: Identifiable {
 /// the active-plugin selection.
 @MainActor
 final class PluginManager: ObservableObject {
-    static let defaultSourceURL = "https://raw.githubusercontent.com/zjoenguyenz/jtv-source/main/plugins.json"
+    static let defaultSourceURL = "http://159.195.239.105:8080/jtv-test/plugins.json"
 
     static let adultPluginIds: Set<String> = [
         "missav", "123av", "avdbapi", "sextop1", "sextop2", "topxx",
@@ -343,9 +343,11 @@ final class PluginManager: ObservableObject {
             } catch {
                 DiagLog.log("sync", "source failed host=\(URL(string: source.url)?.host ?? "?") error=\((error as NSError).domain)#\((error as NSError).code)")
                 if (error as? URLError)?.code == .badServerResponse {
-                    // 404/403 from the raw host — for the owner's own
-                    // repo this almost always means it is still private.
-                    errors.append("Chưa tải được danh sách nguồn — kho nguồn đang để riêng tư hoặc link chưa đúng. Các nguồn đã cài vẫn chạy bình thường.")
+                    // 404/403 from the feed host — on this test build the
+                    // feed lives on the owner's server, so this means the
+                    // server did not serve the file (service down or the
+                    // file is not there), not a repo-privacy problem.
+                    errors.append("Chưa tải được danh sách nguồn — máy chủ nguồn chưa phục vụ được file này hoặc link chưa đúng. Các nguồn đã cài vẫn chạy bình thường.")
                 } else {
                     errors.append(error.localizedDescription)
                 }
