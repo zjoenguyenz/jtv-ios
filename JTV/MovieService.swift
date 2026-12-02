@@ -703,11 +703,62 @@ final class MovieService: ObservableObject {
                     lastSpecSignature = signature
                     DiagLog.log("resolve", "spec plugin=\(pluginId) hop=\(hopIndex + 1) method=\(wantsPost ? "POST" : "GET") host=\(URL(string: currentURL)?.host ?? "?") refetch=\(step.refetch ? 1 : 0)")
                 }
-                if wantsPost {
-                    payload = try await Net.fetchTextPOST(currentURL, body: specBody,
-                                                          headers: currentHeaders, contentType: specMime)
-                } else {
-                    payload = try await Net.fetchText(currentURL, headers: currentHeaders)
+                // JavSnap /v/ detour (1.22.30, FL-612): the
+                // /v/<token> hop's gate refuses the app's
+                // URLSession stack outright, so a plain GET hop
+                // to exactly that URL shape rides the WebView
+                // stack instead — WebKit being the one client
+                // stack never refused by a client-keyed gate on
+                // this device (the nhplayer detour passes on
+                // it; whether it also passes THIS gate is what
+                // the device trial exists to learn). The
+                // detour returns the playlist body AND the URL
+                // the navigation landed on after the 302, and
+                // currentURL moves to that landing URL: the
+                // next parse (the plugin's playlist branch)
+                // then terminates the chain at the o-* URL,
+                // exactly as if URLSession had followed the
+                // redirect itself — the loader never re-fetches
+                // /v/ at materialize. Acceptance requires all
+                // three of: the plugin's own playlist anchor, a
+                // final URL inside the vid-snap family, and a
+                // final URL that is no longer the /v/ hop
+                // itself; any other outcome (refusal page,
+                // empty body, foreign redirect, a playlist
+                // still served at the /v/ URL) falls through
+                // to the legacy fetch below,
+                // which throws today's error and ends the
+                // chain exactly as today. Spec-carrying and
+                // POST hops never take the detour.
+                var detourHandled = false
+                if !wantsPost, !isSpec,
+                   let hopURL = URL(string: currentURL),
+                   Net.isVidSnapPlayerHop(hopURL) {
+                    if let resolved = await WebFetcher.fetchResolvedText(url: hopURL, headers: currentHeaders),
+                       Net.isVidSnapHost(resolved.finalURL),
+                       !Net.isVidSnapPlayerHop(resolved.finalURL),
+                       resolved.body.drop(while: { $0.unicodeScalars.allSatisfy { " \t\r\n\u{0B}\u{0C}\u{FEFF}\u{00A0}".unicodeScalars.contains($0) } }).hasPrefix("#EXTM3U") {
+                        DiagLog.log("resolve", "vidsnap-webview hop=\(hopIndex + 1) outcome=ok final-host=\(resolved.finalURL.host ?? "?") bytes=\(resolved.body.utf8.count)")
+                        payload = resolved.body
+                        currentURL = resolved.finalURL.absoluteString
+                        // The chain reached the o-* URL, not
+                        // the spent token URL: a later
+                        // last-resort embed fallback must open
+                        // what the chain actually reached
+                        // (gate fix, round 1).
+                        lastEmbedURL = currentURL
+                        detourHandled = true
+                    } else {
+                        DiagLog.log("resolve", "vidsnap-webview hop=\(hopIndex + 1) outcome=rejected")
+                    }
+                }
+                if !detourHandled {
+                    if wantsPost {
+                        payload = try await Net.fetchTextPOST(currentURL, body: specBody,
+                                                              headers: currentHeaders, contentType: specMime)
+                    } else {
+                        payload = try await Net.fetchText(currentURL, headers: currentHeaders)
+                    }
                 }
             } catch {
                 // L-16: a hop fetch that throws used to kill

@@ -219,6 +219,26 @@ enum Net {
         return url.path == "/player.php" || url.path == "/player-core-v2.php"
     }
 
+    /// vid-snap-player.com family check (1.22.30): the bare
+    /// domain or any subdomain of it (the playlist is served
+    /// from o-*.vid-snap-player.com after the /v/ redirect).
+    static func isVidSnapHost(_ url: URL) -> Bool {
+        guard let host = url.host?.lowercased() else { return false }
+        return host == "vid-snap-player.com" || host.hasSuffix(".vid-snap-player.com")
+    }
+
+    /// The JavSnap token hop (1.22.30): GET
+    /// vid-snap-player.com/v/<token>, the one hop of the
+    /// javsnap chain that the stack-keyed gate refuses for
+    /// URLSession on every UA, every egress, and both
+    /// URLSession instances the app uses (FL-612). The
+    /// resolve loop detours ONLY this exact shape through a
+    /// WebKit load (WebFetcher.fetchResolvedText); every
+    /// other URL in every chain keeps the legacy fetch.
+    static func isVidSnapPlayerHop(_ url: URL) -> Bool {
+        isVidSnapHost(url) && url.path.hasPrefix("/v/")
+    }
+
     /// POST variant for plugin hop configs that carry a postBody
     /// (e.g. vlxx's /ajax.php player call). Same retry policy.
     /// Fetch-spec (1.22.25): `contentType` is the RESOLVED MIME
@@ -332,6 +352,53 @@ final class WebFetcher: NSObject, WKNavigationDelegate {
 
     static func fetchHTML(url: URL) async -> String? {
         await shared.fetch(url: url)
+    }
+
+    /// The product of a resolved-text load (1.22.30): the
+    /// final document's raw text plus the URL the navigation
+    /// landed on after following redirects. Neither lane
+    /// above can carry this pair back to a caller — the HTML
+    /// lane returns a DOM serialization (entity-escaped, and
+    /// the request URL is all the caller ever knows) and the
+    /// bytes lane returns canvas pixels of an image
+    /// document.
+    struct ResolvedText {
+        let body: String
+        let finalURL: URL
+    }
+
+    /// Loads a URL in a WebKit stack and returns the landed
+    /// document's raw text together with the FINAL URL
+    /// after redirects (1.22.30, DESIGN build-12230 §3.2).
+    /// Built for a text/plain document behind a redirect
+    /// (the JavSnap /v/<token> → o-* playlist hop): WKWebView
+    /// renders text/plain as a text document, so the body
+    /// text is the raw payload, not a DOM serialization.
+    /// The caller's headers (the chain hop's UA + Referer)
+    /// ride the navigation via Net.makeRequest, exactly as
+    /// on the bytes lane.
+    ///
+    /// Why a WebKit load at all: the /v/ gate is keyed on
+    /// the client stack, not on cookies or UA (FL-612) —
+    /// URLSession is refused on every egress and UA tried,
+    /// while WebKit is the one client stack never refused
+    /// by a client-keyed gate on this device (the nhplayer
+    /// detour passes on it; whether it also passes THIS
+    /// gate is what the 1.22.30 device trial exists to
+    /// learn). The load runs on a dedicated web view
+    /// created for this load alone (ResolvedTextLoad), so
+    /// it shares no state with the lanes above beyond the
+    /// default website data store's cookies. A refusal page
+    /// is returned as-is and rejected by the caller's
+    /// acceptance test; a download disposition returns nil,
+    /// and a timeout returns nil unless an extractor has
+    /// already earned a win it is still harvesting cookies
+    /// for, in which case the timeout delivers that win
+    /// (see ResolvedTextLoad's pendingWin). On any nil the
+    /// caller falls back to its plain fetch, so this path
+    /// can only ever add a success path.
+    static func fetchResolvedText(url: URL, headers: [String: String] = [:]) async -> ResolvedText? {
+        await ResolvedTextLoad().run(url: url, headers: headers)
     }
 
     /// One clearance task per HOST per session: a rail of twenty
@@ -619,6 +686,191 @@ final class WebFetcher: NSObject, WKNavigationDelegate {
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
         if let lane = lane(for: webView) { finish(lane: lane, nil); finishData(lane: lane, nil) }
+    }
+}
+
+// MARK: - Resolved-text loading (1.22.30)
+
+/// One resolved-text load (1.22.30, DESIGN build-12230
+/// §3.2): a WKWebView created for this load alone, driven
+/// by this object as its navigation delegate, and released
+/// when the load finishes. It deliberately does NOT ride
+/// WebFetcher's shared lanes: those lanes, their web
+/// views, their timeout task and their delegate handlers
+/// stay byte-identical to the shipped code, and no
+/// navigation of this load can ever reach them (or theirs
+/// this one) — the only shared state is the default
+/// website data store, whose cookies this load harvests
+/// into the shared jar exactly as the lanes do. The
+/// object is retained for the load's duration by its own
+/// timeout task (whose closure holds it until the task
+/// completes or is cancelled at finish) and by any
+/// extractor task still polling.
+@MainActor
+private final class ResolvedTextLoad: NSObject, WKNavigationDelegate {
+    private var webView: WKWebView?
+    private var continuation: CheckedContinuation<WebFetcher.ResolvedText?, Never>?
+    /// The identity of this load's navigation — the
+    /// delegate failure callbacks carry no generation, so
+    /// this is how a failure is attributed to this load.
+    private var navigation: WKNavigation?
+    private var timeoutTask: Task<Void, Never>?
+    private var extractorsRunning = 0
+    private var finished = false
+    /// A win an extractor loop has already earned but not
+    /// yet delivered because it is still harvesting
+    /// cookies (gate fix, final-4 round 1): if the load's
+    /// timeout fires during that harvest, it delivers
+    /// this win instead of nil, so a slow chain cannot
+    /// lose an earned verdict at the deadline.
+    private var pendingWin: WebFetcher.ResolvedText?
+
+    func run(url: URL, headers: [String: String]) async -> WebFetcher.ResolvedText? {
+        await withCheckedContinuation { (cont: CheckedContinuation<WebFetcher.ResolvedText?, Never>) in
+            continuation = cont
+            // Created exactly as WebFetcher creates its
+            // lane views: default data store (so the
+            // shared cookie jar applies), the app default
+            // UA on the view (the request itself carries
+            // the hop's headers via Net.makeRequest), and
+            // attached invisibly to the key window, since
+            // WebKit can throttle timers in fully detached
+            // views.
+            let config = WKWebViewConfiguration()
+            config.websiteDataStore = .default()
+            let wv = WKWebView(frame: CGRect(x: 0, y: 0, width: 390, height: 844), configuration: config)
+            wv.customUserAgent = Net.defaultUA
+            wv.navigationDelegate = self
+            webView = wv
+            if let window = UIApplication.shared.connectedScenes
+                .compactMap({ $0 as? UIWindowScene })
+                .flatMap({ $0.windows })
+                .first(where: { $0.isKeyWindow }) {
+                wv.isHidden = true
+                window.addSubview(wv)
+            }
+            timeoutTask = Task { @MainActor in
+                // 20 s: the load is one redirect plus a
+                // small text document, and the extractor's
+                // nil path resolves in ~7 s once a
+                // navigation completes — an unfinished
+                // navigation at 20 s is dead.
+                try? await Task.sleep(nanoseconds: 20_000_000_000)
+                // Deliver an earned-but-undelivered win if
+                // an extractor is still harvesting for it;
+                // nil otherwise (see pendingWin).
+                self.finish(self.pendingWin)
+            }
+            navigation = wv.load(Net.makeRequest(url: url, headers: headers))
+        }
+    }
+
+    private func finish(_ resolved: WebFetcher.ResolvedText?) {
+        guard !finished else { return }
+        finished = true
+        timeoutTask?.cancel()
+        timeoutTask = nil
+        webView?.stopLoading()
+        webView?.removeFromSuperview()
+        webView = nil
+        continuation?.resume(returning: resolved)
+        continuation = nil
+    }
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        // Counted synchronously, before the task is
+        // spawned (gate fix, final-5 round 1): a loop
+        // counts as running from this callback on, so a
+        // nil verdict being delivered elsewhere in this
+        // class can never pre-empt a loop that has fired
+        // but whose task has not been scheduled yet.
+        // extract() decrements on every exit.
+        extractorsRunning += 1
+        Task { @MainActor in
+            await self.extract()
+        }
+    }
+
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        // Only this load's own navigation may fail it. A
+        // redirect-spawned navigation's failure leaves the
+        // load to its extractors and its timeout; an
+        // unknown identity (load returned nil) likewise
+        // defers to the timeout.
+        if let stored = self.navigation, navigation === stored {
+            finish(nil)
+        }
+    }
+
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        if let stored = self.navigation, navigation === stored {
+            finish(nil)
+        }
+    }
+
+    /// The bytes lane's verdict discipline, scoped to this
+    /// one load: a successful extraction from ANY loop
+    /// wins, a nil verdict is delivered only by the last
+    /// loop out, and the load's timeout is the final
+    /// backstop. Several loops can run, because one load
+    /// can fire several didFinish callbacks (redirect
+    /// chains) — each polls the web view's CURRENT
+    /// document, which is this load's own chain by
+    /// construction.
+    private func extract() async {
+        let snapshot = await poll()
+        if finished {
+            extractorsRunning -= 1
+            return
+        }
+        if let snapshot, let webView {
+            let win = WebFetcher.ResolvedText(body: snapshot.body, finalURL: snapshot.url)
+            pendingWin = win
+            await harvestCookies(from: webView)
+            finish(win)
+            extractorsRunning -= 1
+            return
+        }
+        extractorsRunning -= 1
+        if extractorsRunning == 0 {
+            if let webView { await harvestCookies(from: webView) }
+            // Re-checked after the harvest (gate fix,
+            // final-4 round 1): a didFinish during the
+            // harvest starts a new loop, and then this is
+            // no longer the last loop out — the nil verdict
+            // belongs to that loop, not this one.
+            if extractorsRunning == 0, !finished {
+                finish(nil)
+            }
+        }
+    }
+
+    /// Polls like WebFetcher's bytes lane: first poll at
+    /// 0.9 s, then 1.2 s spacing, at most 6 polls. A poll
+    /// wins when the document's body text is non-empty,
+    /// and returns the body and the web view's URL read
+    /// back-to-back in the same poll pass.
+    private func poll() async -> (body: String, url: URL)? {
+        guard let webView else { return nil }
+        for attempt in 0..<6 {
+            try? await Task.sleep(nanoseconds: attempt == 0 ? 900_000_000 : 1_200_000_000)
+            if finished { return nil }
+            let raw = try? await webView.evaluateJavaScript("document.body ? document.body.textContent : ''")
+            if let text = raw as? String, !text.isEmpty, let url = webView.url {
+                return (text, url)
+            }
+        }
+        return nil
+    }
+
+    /// Identical to WebFetcher's harvest: cookies the
+    /// WebKit stack collected ride the shared jar, so the
+    /// lanes and Net.session see them too.
+    private func harvestCookies(from webView: WKWebView) async {
+        let cookies = await webView.configuration.websiteDataStore.httpCookieStore.allCookies()
+        for cookie in cookies {
+            HTTPCookieStorage.shared.setCookie(cookie)
+        }
     }
 }
 
