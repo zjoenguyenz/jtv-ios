@@ -291,6 +291,7 @@ final class HLSProxyLoader: NSObject, AVAssetResourceLoaderDelegate, @unchecked 
         let scratch = HLSProxyLoader(headers: headers)
         var loopbackByOrigin: [URL: URL] = [:]
         var variantCount = 0
+        var totalSegments = 0
         for ref in refs where loopbackByOrigin[ref.origin] == nil {
             guard let (tierData, tierFinalURL) = await fetchWithPolicy(url: ref.origin, headers: headers, logFailures: false) else {
                 return await decline("variant-fetch")
@@ -306,7 +307,25 @@ final class HLSProxyLoader: NSObject, AVAssetResourceLoaderDelegate, @unchecked 
                   !tierText.contains("__hls_proxy/") else {
                 return await decline("variant-wrapped")
             }
-            guard let loopback = await LocalHLSServer.shared.register(tier.data) else {
+            // F4a (1.22.32) — repoint this tier's segment
+            // lines at loopback proxy entries, so AVPlayer's
+            // segment fetches come to LocalHLSServer and ride
+            // the stream headers upstream (build-12232/
+            // DESIGN.md §4) instead of going direct to o-*
+            // in the player's own shape — the rung the
+            // 1.22.31 device verdict convicted (both gates
+            // passed, playback held at 0:00). The proxy URLs
+            // join `registered` BEFORE the failure check, so
+            // a decline from here drains them through F7
+            // like everything else; a half-proxied tier
+            // never escapes.
+            let repointed = await Self.repointSegments(tierText, tierFinalURL: tierFinalURL, headers: headers)
+            registered.append(contentsOf: repointed.proxyURLs)
+            guard let tierBody = repointed.data else {
+                return await decline("segment-proxy")
+            }
+            totalSegments += repointed.count
+            guard let loopback = await LocalHLSServer.shared.register(tierBody) else {
                 return await decline("register")
             }
             registered.append(loopback)
@@ -353,8 +372,55 @@ final class HLSProxyLoader: NSObject, AVAssetResourceLoaderDelegate, @unchecked 
             return await decline("master-parse")
         }
         let flattenedData = Data(flattenedText.utf8)
+        DiagLog.log("hls", "phase=materialize outcome=segments-proxied segments=\(totalSegments)")
         DiagLog.log("hls", "phase=materialize outcome=loopback-flatten variants=\(variantCount) bytes=\(flattenedData.count)")
         return (text: flattenedText, registered: registered)
+    }
+
+    /// F4a's worker (1.22.32): rewrites the segment lines of
+    /// one PREPARED vid-snap media tier to loopback proxy
+    /// URLs (LocalHLSServer.registerProxy), leaving every
+    /// other byte of the tier untouched. Segment lines are
+    /// the non-empty, non-tag lines — the same lines
+    /// rewritePlaylist counted when it logged them as
+    /// direct. Each is resolved against the tier's final
+    /// URL with wrap()'s resolution; a line that does not
+    /// resolve to http/https is left byte-identical
+    /// (defensive — the prepared text's segment lines are
+    /// the absolute URLs wrap() emitted). Returns the
+    /// rewritten body and segment count, plus every proxy
+    /// URL registered along the way — including on failure
+    /// (data == nil when any registration failed), so the
+    /// caller can drain them through the flatten's F7
+    /// cleanup: a half-proxied tier never escapes, and no
+    /// registration is ever stranded.
+    private static func repointSegments(_ tierText: String, tierFinalURL: URL,
+                                        headers: [String: String]) async
+        -> (data: Data?, count: Int, proxyURLs: [URL]) {
+        var proxyURLs: [URL] = []
+        var count = 0
+        var out: [String] = []
+        let lines = tierText.components(separatedBy: "\n")
+        out.reserveCapacity(lines.count)
+        for rawLine in lines {
+            let line = rawLine.trimmingCharacters(in: .whitespaces)
+            if line.isEmpty || line.hasPrefix("#") {
+                out.append(rawLine)
+                continue
+            }
+            guard let absolute = URL(string: line, relativeTo: tierFinalURL)?.absoluteURL,
+                  absolute.scheme == "http" || absolute.scheme == "https" else {
+                out.append(rawLine)
+                continue
+            }
+            guard let loopback = await LocalHLSServer.shared.registerProxy(url: absolute, headers: headers) else {
+                return (nil, count, proxyURLs)
+            }
+            proxyURLs.append(loopback)
+            count += 1
+            out.append(loopback.absoluteString)
+        }
+        return (Data(out.joined(separator: "\n").utf8), count, proxyURLs)
     }
 
     // MARK: - AVAssetResourceLoaderDelegate

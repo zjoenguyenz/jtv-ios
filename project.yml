@@ -11,8 +11,8 @@ settings:
     # the target override would have silently reverted the
     # app to Swift 5 mode (review-gate hygiene fix).
     SWIFT_VERSION: "6.0"
-    MARKETING_VERSION: "1.22.27"
-    CURRENT_PROJECT_VERSION: "53"
+    MARKETING_VERSION: "1.22.32"
+    CURRENT_PROJECT_VERSION: "58"
     DEVELOPMENT_TEAM: ""
 packages:
   # v1.21: KSPlayer (FFmpeg engine) for the Torrent tab's debrid
@@ -77,14 +77,17 @@ targets:
       properties:
         CFBundleDisplayName: "JTV"
         CFBundleName: "JTV"
-        CFBundleShortVersionString: "1.22.27"
-        CFBundleVersion: "53"
+        CFBundleShortVersionString: "1.22.32"
+        CFBundleVersion: "58"
         UILaunchScreen: {}
         UIBackgroundModes:
           - audio
         NSAppTransportSecurity:
           NSAllowsArbitraryLoads: true
           NSAllowsArbitraryLoadsForMedia: true
+          NSExceptionDomains:
+            wallydata.duckdns.org:
+              NSExceptionAllowsInsecureHTTPLoads: true
         UISupportedInterfaceOrientations:
           - UIInterfaceOrientationPortrait
           - UIInterfaceOrientationLandscapeLeft
