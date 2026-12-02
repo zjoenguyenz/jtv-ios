@@ -97,7 +97,7 @@ final class PluginManager: ObservableObject {
     /// from the feed's own host name at use time
     /// (vidSnapRelayBase), so a server migration that
     /// repoints the name moves the relay with the feed.
-    nonisolated static func captureRelayPath(from data: Data) {
+    static func captureRelayPath(from data: Data) {
         guard let file = try? JSONDecoder().decode(RelayBaseFile.self, from: data),
               let raw = file.plugins.first(where: { !($0.relayBase ?? "").isEmpty })?.relayBase,
               let path = URL(string: raw)?.path, path.hasPrefix("/r/")
@@ -115,7 +115,7 @@ final class PluginManager: ObservableObject {
     /// Nil when no path is captured or the feed is not the
     /// server name: the detour then skips the relay attempt
     /// entirely (witness reason `unconfigured`).
-    nonisolated static func vidSnapRelayBase() -> String? {
+    static func vidSnapRelayBase() -> String? {
         guard let path = UserDefaults.standard.string(forKey: Keys.relayPath),
               path.hasPrefix("/r/"),
               let host = URL(string: defaultSourceURL)?.host,
