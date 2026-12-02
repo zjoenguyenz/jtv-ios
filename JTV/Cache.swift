@@ -219,6 +219,177 @@ enum Net {
         return url.path == "/player.php" || url.path == "/player-core-v2.php"
     }
 
+    /// vid-snap-player.com family check (1.22.30): the bare
+    /// domain or any subdomain of it (the playlist is served
+    /// from o-*.vid-snap-player.com after the /v/ redirect).
+    static func isVidSnapHost(_ url: URL) -> Bool {
+        guard let host = url.host?.lowercased() else { return false }
+        return host == "vid-snap-player.com" || host.hasSuffix(".vid-snap-player.com")
+    }
+
+    /// The JavSnap token hop (1.22.30): GET
+    /// vid-snap-player.com/v/<token>, the one hop of the
+    /// javsnap chain that the stack-keyed gate refuses for
+    /// URLSession on every UA, every egress, and both
+    /// URLSession instances the app uses (FL-612). The
+    /// resolve loop detours ONLY this exact shape through a
+    /// WebKit load (WebFetcher.fetchVidSnapPlaylist); every
+    /// other URL in every chain keeps the legacy fetch.
+    static func isVidSnapPlayerHop(_ url: URL) -> Bool {
+        isVidSnapHost(url) && url.path.hasPrefix("/v/")
+    }
+
+    /// The Origin value the vid-snap playlist tier keys on
+    /// (1.22.31, DESIGN build-12231 §2): the scheme + host
+    /// of the family's page origin — https://vid-snap-player.com
+    /// for any hop URL on the family. Derived, never
+    /// hardcoded, so a hop on any family host yields its
+    /// own origin. The tier answers 403 without this exact
+    /// value on every tier (master, variant, segments) and
+    /// 404 for a foreign one — measured by header bisection
+    /// from the owner's home egress (d7/d8/d9 probes).
+    static func originHeader(for url: URL) -> String? {
+        guard isVidSnapHost(url), let scheme = url.scheme, let host = url.host else { return nil }
+        return "\(scheme)://\(host)"
+    }
+
+    /// The playlist-head test shared by the vid-snap
+    /// lane's body classifier and the resolve loop's
+    /// acceptance (1.22.31): v1's scalar-trim + #EXTM3U
+    /// anchor, factored out so the two can never drift.
+    /// The trim set is a strict subset of JavaScript \s
+    /// (build-12230/DESIGN.md §3.3), and the test is
+    /// scalar-based so a lone CR, a lone LF, and a CRLF
+    /// pair all trim.
+    static func isPlaylistHead(_ text: String) -> Bool {
+        text.drop(while: { $0.unicodeScalars.allSatisfy { " \t\r\n\u{0B}\u{0C}\u{FEFF}\u{00A0}".unicodeScalars.contains($0) } }).hasPrefix("#EXTM3U")
+    }
+
+    /// Body classification for the vid-snap lane's witness
+    /// line (1.22.31, DESIGN build-12231 §6): the class +
+    /// UTF-8 length, never content — playlist (the
+    /// #EXTM3U anchor), html (a refusal/challenge page),
+    /// empty, or other.
+    static func bodyClass(_ body: String) -> String {
+        if body.isEmpty { return "empty:0" }
+        if isPlaylistHead(body) { return "playlist:\(body.utf8.count)" }
+        let head = body.drop(while: { $0.unicodeScalars.allSatisfy { " \t\r\n\u{0B}\u{0C}\u{FEFF}\u{00A0}".unicodeScalars.contains($0) } })
+        if head.hasPrefix("<") { return "html:\(body.utf8.count)" }
+        return "other:\(body.utf8.count)"
+    }
+
+    /// One shaped GET for the vid-snap lane's stage B
+    /// (1.22.31): the cfPlainRetry discipline — single
+    /// attempt, no retries of its own, never throws — but
+    /// unlike cfPlainRetry it reports the HTTP status and
+    /// the response's final URL alongside the body,
+    /// because stage B's witness needs all three
+    /// (DESIGN build-12231 §6). Nil on any transport
+    /// error; the caller classifies the outcome itself.
+    static func fetchShapedText(url: URL, headers: [String: String]) async -> (status: Int, body: String, finalURL: URL)? {
+        var req = makeRequest(url: url, headers: headers)
+        req.timeoutInterval = 12
+        guard let (data, response) = try? await session.data(for: req),
+              let http = response as? HTTPURLResponse else { return nil }
+        let text = String(data: data, encoding: .utf8) ?? String(decoding: data, as: UTF8.self)
+        return (http.statusCode, text, http.url ?? url)
+    }
+
+    /// The relay attempt's outcome for the vid-snap detour
+    /// (1.22.33, DESIGN build-12233 §4.2/§6): the terminal
+    /// pair when the route produced one (body + the o-*
+    /// final URL), the route's HTTP status when it
+    /// answered, the elapsed time, and exactly one reason
+    /// code per exit. witnessFields renders the §6 fields
+    /// — hosts and classes only, never a URL (the relay
+    /// base carries a token path and is never logged
+    /// anywhere in the app).
+    struct VidSnapRelayOutcome {
+        let body: String?
+        let finalURL: URL?
+        let status: Int?
+        let reason: String
+        let ms: Int
+
+        var witnessFields: String {
+            "reason=\(reason) status=\(status.map(String.init) ?? "-") final-host=\(finalURL?.host ?? "-") body=\(body.map(Net.bodyClass) ?? "none") ms=\(ms)"
+        }
+    }
+
+    /// One GET of the server relay's /vsnap route
+    /// (1.22.33): single attempt, 40 s request timeout,
+    /// never throws — the fetchShapedText discipline. The
+    /// relay performs the /v/ spend and the o-* fetch
+    /// server-side (its stack passes the gate the app's
+    /// own cannot — build-12233/DESIGN §2) and answers
+    /// the lane's terminal pair as JSON. This client
+    /// classifies, it does not trust: the returned pair
+    /// must pass the same family/playlist tests the
+    /// lane's outcome faces before the seam accepts it,
+    /// and every exit carries exactly one reason code
+    /// (DESIGN §6).
+    static func fetchVidSnapRelay(relayBase: String, hopURL: URL, headers: [String: String]) async -> VidSnapRelayOutcome {
+        let started = Date()
+        func outcome(_ body: String?, _ finalURL: URL?, _ status: Int?, _ reason: String) -> VidSnapRelayOutcome {
+            VidSnapRelayOutcome(body: body, finalURL: finalURL, status: status, reason: reason,
+                                ms: Int(Date().timeIntervalSince(started) * 1000))
+        }
+        // The query values are encoded against the RFC 3986
+        // unreserved set ONLY — deliberately not URLComponents:
+        // it leaves "+" raw in query values, and the relay's
+        // parse_qs decodes a raw "+" as a space, which would
+        // corrupt any hop URL or Referer carrying one (gate
+        // round 1, Lens C). Encoded this way, the relay
+        // recovers both values byte-exactly.
+        let strict = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-._~"))
+        guard let u = hopURL.absoluteString.addingPercentEncoding(withAllowedCharacters: strict),
+              let ref = (headers["Referer"] ?? "").addingPercentEncoding(withAllowedCharacters: strict),
+              let url = URL(string: relayBase + "/vsnap?u=" + u + "&ref=" + ref) else {
+            return outcome(nil, nil, nil, "bad-url")
+        }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 40
+        let data: Data
+        let http: HTTPURLResponse
+        do {
+            let (d, response) = try await session.data(for: req)
+            guard let h = response as? HTTPURLResponse else { return outcome(nil, nil, nil, "transport") }
+            data = d
+            http = h
+        } catch let error as URLError where error.code == .timedOut {
+            return outcome(nil, nil, nil, "timeout")
+        } catch {
+            return outcome(nil, nil, nil, "transport")
+        }
+        guard http.statusCode == 200 else {
+            return outcome(nil, nil, http.statusCode, "http-\(http.statusCode)")
+        }
+        if let object = try? JSONSerialization.jsonObject(with: data),
+           let dict = object as? [String: Any],
+           let finalString = dict["finalURL"] as? String,
+           let body = dict["body"] as? String,
+           let finalURL = URL(string: finalString) {
+            guard isVidSnapHost(finalURL), !isVidSnapPlayerHop(finalURL) else {
+                return outcome(nil, finalURL, http.statusCode, "bad-final")
+            }
+            guard isPlaylistHead(body) else {
+                return outcome(body, finalURL, http.statusCode, "bad-body")
+            }
+            return outcome(body, finalURL, http.statusCode, "ok")
+        }
+        // Not the route's JSON: a step-1 2xx passthrough (the
+        // gate answering at the /v/ URL itself, no redirect).
+        // If the body is the playlist, name it exactly — the
+        // seam still rejects it (the final URL IS the hop),
+        // but the witness must not call it JSON corruption
+        // (gate round 1, Lens C).
+        let text = String(data: data, encoding: .utf8) ?? String(decoding: data, as: UTF8.self)
+        if isPlaylistHead(text) {
+            return outcome(text, hopURL, http.statusCode, "direct-200")
+        }
+        return outcome(nil, nil, http.statusCode, "bad-json")
+    }
+
     /// POST variant for plugin hop configs that carry a postBody
     /// (e.g. vlxx's /ajax.php player call). Same retry policy.
     /// Fetch-spec (1.22.25): `contentType` is the RESOLVED MIME
@@ -332,6 +503,61 @@ final class WebFetcher: NSObject, WKNavigationDelegate {
 
     static func fetchHTML(url: URL) async -> String? {
         await shared.fetch(url: url)
+    }
+
+    /// The outcome of one vid-snap hop load (1.22.31,
+    /// DESIGN build-12231 §4.2/§6): the playlist body and
+    /// the o-* final URL when a stage produced them, plus
+    /// the witness fields for EVERY stage that ran. The
+    /// v1 lane's bare "rejected" could not separate its
+    /// live hypotheses (FL-612), so this struct carries
+    /// the separation itself: per-stage status, final
+    /// host, and body class, and one reason code naming
+    /// the exit.
+    struct VidSnapHopOutcome {
+        let body: String?
+        let finalURL: URL?
+        let stage: String
+        let aStatus: Int?
+        let aFinalHost: String?
+        let aBodyClass: String
+        let bStatus: Int?
+        let bFinalHost: String?
+        let bBodyClass: String
+        let reason: String
+
+        /// The witness field block for the resolve log
+        /// line: hosts and classes only, never URLs or
+        /// content (DiagLog redaction law).
+        var witnessFields: String {
+            "stage=\(stage) a-status=\(aStatus.map { String($0) } ?? "-") a-final-host=\(aFinalHost ?? "-") a-body=\(aBodyClass) b-status=\(bStatus.map { String($0) } ?? "-") b-final-host=\(bFinalHost ?? "-") b-body=\(bBodyClass) reason=\(reason)"
+        }
+    }
+
+    /// Obtains the vid-snap /v/ hop's playlist with a
+    /// player-shaped request instead of a document
+    /// navigation (1.22.31, DESIGN build-12231 §3).
+    /// Stage A fetch()es the hop URL from the embed
+    /// page's own JS context in a WebView — the request
+    /// shape the o-* tier's CORS block is built for.
+    /// WebKit is expected to present the embed page's
+    /// Origin on that fetch (the tier's ACAO echo is the
+    /// evidence, DESIGN §3A); whether it does, and
+    /// whether the response is readable from the page,
+    /// is stage A's device witness, with named exits if
+    /// not. Stage B, when A is unavailable or
+    /// rejected, learns the o-* URL from a WebView
+    /// navigation and fetches it via URLSession with the
+    /// hop headers plus that Origin. The load runs on a
+    /// dedicated web view created for this load alone
+    /// (VidSnapHopLoad), sharing no state with the lanes
+    /// above beyond the default website data store's
+    /// cookies. Whatever the outcome, the caller applies
+    /// its own acceptance test and falls back to its
+    /// plain fetch on rejection, so this path can only
+    /// ever add a success path.
+    static func fetchVidSnapPlaylist(embedPageURL: URL?, hopURL: URL, headers: [String: String] = [:]) async -> VidSnapHopOutcome {
+        await VidSnapHopLoad().run(embedPageURL: embedPageURL, hopURL: hopURL, headers: headers)
     }
 
     /// One clearance task per HOST per session: a rail of twenty
@@ -619,6 +845,537 @@ final class WebFetcher: NSObject, WKNavigationDelegate {
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
         if let lane = lane(for: webView) { finish(lane: lane, nil); finishData(lane: lane, nil) }
+    }
+}
+
+// MARK: - Vid-snap hop loading (1.22.31)
+
+/// One vid-snap hop load (1.22.31, DESIGN build-12231
+/// §4.2): a WKWebView created for this load alone, driven
+/// by this object as its navigation delegate, and released
+/// when the load finishes. Like the v1 load it replaces,
+/// it deliberately does NOT ride WebFetcher's shared
+/// lanes: those lanes, their web views, their timeout task
+/// and their delegate handlers stay byte-identical to the
+/// shipped code, and no navigation of this load can ever
+/// reach them (or theirs this one) — the only shared state
+/// is the default website data store, whose cookies this
+/// load harvests into the shared jar exactly as the lanes
+/// do. Where v1 navigated straight to the /v/ URL and read
+/// the landed document — which the o-* tier answers with a
+/// bare nginx 403, a document navigation being the wrong
+/// request shape there (Safari decider, 2026-12-01) — this
+/// load asks for the playlist the way the site's own
+/// player does:
+///
+/// - Phase A loads the chain's embed page and fetch()es
+///   the hop URL from the page's JS context. WebKit is
+///   expected to present the Origin the o-* tier keys
+///   on, and the tier's CORS answer (ACAO echoing the
+///   embed origin) is the evidence the status, the
+///   final URL, and the body will be readable from the
+///   page — both are stage A's device witness
+///   (DESIGN §3A), not premises.
+/// - Phase B (A unavailable or rejected) navigates to the
+///   hop URL only to learn the o-* final URL, then
+///   fetches that URL via URLSession with the hop headers
+///   plus the keyed Origin.
+///
+/// Every exit is classified into the outcome's witness
+/// fields (DESIGN §6) — a bare "rejected" is the failure
+/// this design exists to never repeat. The object is
+/// retained for the load's duration by its watchdog task
+/// and by any poll or fetch task still running.
+@MainActor
+private final class VidSnapHopLoad: NSObject, WKNavigationDelegate {
+    private var webView: WKWebView?
+    private var continuation: CheckedContinuation<WebFetcher.VidSnapHopOutcome, Never>?
+    private var finished = false
+    private var watchdogTask: Task<Void, Never>?
+    /// finish()'s bounded-harvest arbitration (gate fix,
+    /// round 3): the harvest races a 2 s bound, and both
+    /// sides release the same wait through this class
+    /// state — no captured locals, all MainActor, resume
+    /// exactly once.
+    private var harvestWaitContinuation: CheckedContinuation<Void, Never>?
+    private var harvestWaitDone = false
+
+    // Load parameters and phase state. Phases: 0 = A page
+    // loading, 1 = A fetch in flight, 2 = B revealing,
+    // 3 = B fetching, 4 = finished.
+    private var embedPageURL: URL?
+    private var hopURL: URL?
+    private var headers: [String: String] = [:]
+    private var phase = 0
+    private var startedAt = Date()
+    private var phaseBStartedAt = Date()
+    /// The identities of this load's own navigations —
+    /// the delegate failure callbacks carry no generation,
+    /// so this is how a failure is attributed to a phase
+    /// (v1's rule, per phase).
+    private var embedNavigation: WKNavigation?
+    private var revealNavigation: WKNavigation?
+    /// Set at the reveal navigation's issuance attempt
+    /// (with the phaseBStartedAt re-stamp): the watchdog's
+    /// 8 s reveal budget runs from the attempt, so a
+    /// nil-returning load still gets its verdict on time
+    /// (gate fix, round 2).
+    private var revealIssued = false
+    private var fetchStarted = false
+
+    // Witness accumulation (DESIGN §6).
+    private var stage = "none"
+    private var aStatus: Int?
+    private var aFinalHost: String?
+    private var aBodyClass = "none"
+    private var bStatus: Int?
+    private var bFinalHost: String?
+    private var bBodyClass = "none"
+    private var reason = "a-timeout"
+    private var playlistBody: String?
+    private var playlistFinalURL: URL?
+
+    func run(embedPageURL: URL?, hopURL: URL, headers: [String: String]) async -> WebFetcher.VidSnapHopOutcome {
+        await withCheckedContinuation { (cont: CheckedContinuation<WebFetcher.VidSnapHopOutcome, Never>) in
+            continuation = cont
+            self.embedPageURL = embedPageURL
+            self.hopURL = hopURL
+            self.headers = headers
+            startedAt = Date()
+            // Created exactly as WebFetcher creates its
+            // lane views (and as the v1 load did): default
+            // data store (so the shared cookie jar
+            // applies), the app default UA on the view
+            // (the requests themselves carry the hop's
+            // headers via Net.makeRequest), and attached
+            // invisibly to the key window, since WebKit
+            // can throttle timers in fully detached views.
+            let config = WKWebViewConfiguration()
+            config.websiteDataStore = .default()
+            let wv = WKWebView(frame: CGRect(x: 0, y: 0, width: 390, height: 844), configuration: config)
+            wv.customUserAgent = Net.defaultUA
+            wv.navigationDelegate = self
+            webView = wv
+            if let window = UIApplication.shared.connectedScenes
+                .compactMap({ $0 as? UIWindowScene })
+                .flatMap({ $0.windows })
+                .first(where: { $0.isKeyWindow }) {
+                wv.isHidden = true
+                window.addSubview(wv)
+            }
+            watchdogTask = Task { @MainActor in await self.watchdog() }
+            if let embedPageURL {
+                stage = "A"
+                phase = 0
+                embedNavigation = wv.load(Net.makeRequest(url: embedPageURL, headers: headers))
+            } else {
+                reason = "a-skipped"
+                startPhaseB()
+            }
+        }
+    }
+
+    /// The load's clock (DESIGN §4.2): phase A's 15 s
+    /// budget (page load + fetch — on expiry the seed
+    /// reason "a-timeout" is already the verdict, and
+    /// phase B begins), phase B's 8 s reveal budget, and
+    /// a 40 s global backstop that delivers whatever
+    /// partial outcome exists rather than hanging the
+    /// resolve. Polls every 0.5 s; exits at finish.
+    private func watchdog() async {
+        while !finished {
+            try? await Task.sleep(nanoseconds: 500_000_000)
+            if finished { return }
+            let now = Date()
+            if phase == 0 || phase == 1 {
+                if now.timeIntervalSince(startedAt) >= 15 {
+                    startPhaseB()
+                }
+            } else if phase == 2, revealIssued, now.timeIntervalSince(phaseBStartedAt) >= 8 {
+                reason = "b-reveal-failed"
+                await finish()
+                return
+            }
+            if now.timeIntervalSince(startedAt) >= 40 {
+                // The backstop delivers the partial
+                // outcome under the reason of the phase it
+                // interrupts (gate fix, round 1; DESIGN
+                // §4.2/§6): a shaped fetch still in flight
+                // is a transport exit, a reveal still in
+                // flight a reveal failure. Phases 0/1 keep
+                // the seed — a-timeout is the only reason
+                // they can hold here, since every specific
+                // phase-A exit starts phase B synchronously.
+                if phase == 3 {
+                    reason = "b-transport"
+                } else if phase == 2 {
+                    reason = "b-reveal-failed"
+                }
+                await finish()
+                return
+            }
+        }
+    }
+
+    /// Enters phase B exactly once: harvest first (the
+    /// shaped fetch should see whatever the embed page
+    /// load collected — the lanes' own discipline), then
+    /// navigate to the hop URL to learn where it lands.
+    private func startPhaseB() {
+        guard !finished, phase < 2, let webView, let hopURL else { return }
+        phase = 2
+        stage = stage == "A" ? "AB" : "B"
+        phaseBStartedAt = Date()
+        Task { @MainActor in
+            await self.harvestCookies(from: webView)
+            guard !self.finished, self.phase == 2 else { return }
+            // The reveal budget (DESIGN §4.2) runs from
+            // the navigation's issuance attempt, not
+            // from the harvest: the clock (re)starts and
+            // the issuance is marked here, and the
+            // watchdog applies the budget from the mark —
+            // a nil-returning load included (gate fixes,
+            // rounds 1-2).
+            self.phaseBStartedAt = Date()
+            self.revealIssued = true
+            self.revealNavigation = webView.load(Net.makeRequest(url: hopURL, headers: self.headers))
+        }
+    }
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        if phase == 0, let stored = embedNavigation, navigation === stored {
+            // This load's own embed navigation has
+            // finished (a server redirect keeps the
+            // navigation's identity, so the measured
+            // chain lands here): fire the page-context
+            // fetch exactly once, from the embed page's
+            // own context. A superseding navigation's
+            // didFinish is not this phase's to spend —
+            // the fetch must run from the embed origin,
+            // and a foreign context would both waste the
+            // spend and misattribute the witness (gate
+            // fix, round 1).
+            guard !fetchStarted else { return }
+            fetchStarted = true
+            phase = 1
+            evaluateFetchStarter()
+            Task { @MainActor in await self.pollFetchResult() }
+        } else if phase == 2, let stored = revealNavigation, navigation === stored {
+            // The reveal: only the reveal navigation's
+            // OWN didFinish is accepted — provenance, not
+            // mere issuance (gate fixes, rounds 2-3). A
+            // server redirect keeps the navigation's
+            // identity, so the measured chain lands on
+            // this very object, and its didFinish precedes
+            // any client-side redirect the landing page
+            // might spawn. Any other navigation's
+            // didFinish in this phase is ignored: before
+            // issuance, a late embed didFinish would read
+            // webView.url = the embed page — in-family and
+            // non-/v/ by construction — and counterfeit
+            // the reveal; after issuance, while the reveal
+            // is still provisional, webView.url is STILL
+            // the embed document's URL, and an
+            // embed-spawned navigation finishing in that
+            // window would counterfeit the reveal the same
+            // way, or kill it early with a premature
+            // b-reveal-failed. A reveal that never
+            // finishes is the watchdog's verdict (8 s from
+            // issuance). The document on the landed URL is
+            // the tier's refusal page, irrelevant by
+            // design (DESIGN §3B).
+            guard let landed = webView.url,
+                  Net.isVidSnapHost(landed), !Net.isVidSnapPlayerHop(landed) else {
+                reason = "b-reveal-failed"
+                Task { @MainActor in await self.finish() }
+                return
+            }
+            phase = 3
+            Task { @MainActor in await self.runShapedFetch(revealed: landed) }
+        }
+    }
+
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        failNavigation(navigation)
+    }
+
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        failNavigation(navigation)
+    }
+
+    /// v1's attribution rule, per phase: only this load's
+    /// own current navigation may fail its phase. A
+    /// redirect-spawned or superseded navigation's failure
+    /// leaves the phase to its polls and its budget; an
+    /// unknown identity (load returned nil) likewise
+    /// defers to the watchdog.
+    private func failNavigation(_ navigation: WKNavigation!) {
+        if phase == 0 || phase == 1 {
+            if let stored = embedNavigation, navigation === stored {
+                reason = "a-nav-failed"
+                startPhaseB()
+            }
+        } else if phase == 2, let stored = revealNavigation, navigation === stored {
+            reason = "b-reveal-failed"
+            Task { @MainActor in await finish() }
+        }
+    }
+
+    /// Fires the page-context fetch (DESIGN §4.2): the hop
+    /// URL enters the script as a JSON string literal
+    /// produced by JSONSerialization — never by string
+    /// interpolation — and the fetch's outcome lands on a
+    /// window key the poll reads back. credentials:
+    /// 'include' is the player's own shape: the WebKit
+    /// store's cookies ride the fetch.
+    private func evaluateFetchStarter() {
+        guard let webView, let hopURL,
+              let data = try? JSONSerialization.data(withJSONObject: hopURL.absoluteString, options: [.fragmentsAllowed]),
+              let literal = String(data: data, encoding: .utf8) else {
+            // The starter could not even be built: name
+            // it (gate fix, round 1) instead of letting
+            // the poll spin to a false a-timeout, and let
+            // phase B try.
+            reason = "a-start-failed"
+            startPhaseB()
+            return
+        }
+        let script = """
+        window.__jtvHop = {state: 'pending'};
+        fetch(\(literal), {credentials: 'include'})
+          .then(function(r) { return r.text().then(function(t) {
+            window.__jtvHop = {state: 'done', status: r.status, url: r.url, body: t}; }); })
+          .catch(function(e) { window.__jtvHop = {state: 'error', error: String(e)}; });
+        """
+        // The async overload, like every other
+        // evaluateJavaScript call site in this file: the
+        // script's completion value is a Promise, which
+        // cannot bridge — the call throws that away, and
+        // the side effects (the window key, the in-flight
+        // fetch) are what the poll reads.
+        // The evaluation is side-effecting, so it is
+        // guarded BEFORE its await, not after (gate fix,
+        // round 3 — the poll and the shaped fetch
+        // re-validate after theirs, but a post-await check
+        // here could not un-fire a fetch): if this task is
+        // scheduled late and the watchdog has already
+        // moved the load into phase B, the script must
+        // never evaluate in the reveal page's context and
+        // spend the token unattributably. Between the
+        // guard and the call there is no suspension, so
+        // phase B cannot interleave on the MainActor
+        // before the evaluation is issued to WebKit.
+        Task { @MainActor in
+            guard !self.finished, self.phase == 1 else { return }
+            _ = try? await webView.evaluateJavaScript(script)
+        }
+    }
+
+    /// Polls the fetch key every 0.5 s while phase A is in
+    /// flight; the phase budget itself is the watchdog's.
+    /// A JS exception or an absent key (the page navigated
+    /// away mid-fetch, destroying the context) reads as
+    /// still-pending — the watchdog's a-timeout is that
+    /// exit's verdict.
+    private func pollFetchResult() async {
+        let probe = "(window.__jtvHop && window.__jtvHop.state !== 'pending') ? JSON.stringify(window.__jtvHop) : ''"
+        while !finished, phase == 1 {
+            try? await Task.sleep(nanoseconds: 500_000_000)
+            if finished || phase != 1 { return }
+            guard let webView else { return }
+            let raw = try? await webView.evaluateJavaScript(probe)
+            // Re-validated after the await (gate fix,
+            // round 1): the watchdog may have started
+            // phase B while this evaluation was suspended
+            // — a result that lands now belongs to a
+            // phase that no longer exists, and acting on
+            // it would overwrite phase B's reason or tear
+            // down its reveal.
+            if finished || phase != 1 { return }
+            guard let text = raw as? String, !text.isEmpty,
+                  let data = text.data(using: .utf8),
+                  let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+                  let state = obj["state"] as? String else { continue }
+            if state == "error" {
+                // The promise rejected: the CORS class —
+                // WebKit did not make the final response
+                // readable from the page (DESIGN §3A's
+                // named residual risk).
+                reason = "a-fetch-rejected"
+                startPhaseB()
+                return
+            }
+            if state == "done" {
+                await classifyA(status: obj["status"] as? Int,
+                                urlString: obj["url"] as? String,
+                                body: obj["body"] as? String)
+                return
+            }
+        }
+    }
+
+    /// Records stage A's witness fields and either wins
+    /// the lane or hands over to phase B with the reason
+    /// named (DESIGN §6's code set, in check order:
+    /// status, final URL, body).
+    private func classifyA(status: Int?, urlString: String?, body: String?) async {
+        let finalURL = urlString.flatMap { URL(string: $0) }
+        aStatus = status
+        aFinalHost = finalURL?.host
+        aBodyClass = Net.bodyClass(body ?? "")
+        guard let status, (200...299).contains(status) else {
+            reason = "a-bad-status"
+            startPhaseB()
+            return
+        }
+        guard let finalURL, Net.isVidSnapHost(finalURL), !Net.isVidSnapPlayerHop(finalURL) else {
+            reason = "a-bad-final"
+            startPhaseB()
+            return
+        }
+        guard let body, Net.isPlaylistHead(body) else {
+            reason = "a-bad-body"
+            startPhaseB()
+            return
+        }
+        playlistBody = body
+        playlistFinalURL = finalURL
+        reason = "ok"
+        await finish()
+    }
+
+    /// Phase B's fetch (DESIGN §3B): one shaped URLSession
+    /// GET of the revealed o-* URL — the hop headers plus
+    /// the Origin the tier keys on, derived from the hop
+    /// URL. The status comes back with the body, so this
+    /// stage's witness is exact.
+    private func runShapedFetch(revealed: URL) async {
+        guard let hopURL, let origin = Net.originHeader(for: hopURL) else {
+            reason = "b-no-origin"
+            await finish()
+            return
+        }
+        var shaped = headers
+        shaped["Origin"] = origin
+        let fetched = await Net.fetchShapedText(url: revealed, headers: shaped)
+        // Re-validated after the await (gate fix, round
+        // 2 — the poll's round-1 fix, carried to stage
+        // B): the backstop may have delivered its own
+        // phase-3 verdict while this fetch was in flight;
+        // a late result must not overwrite it.
+        if finished || phase != 3 { return }
+        guard let result = fetched else {
+            reason = "b-transport"
+            await finish()
+            return
+        }
+        bStatus = result.status
+        bFinalHost = result.finalURL.host
+        bBodyClass = Net.bodyClass(result.body)
+        guard (200...299).contains(result.status) else {
+            reason = "b-http-\(result.status)"
+            await finish()
+            return
+        }
+        guard Net.isVidSnapHost(result.finalURL), !Net.isVidSnapPlayerHop(result.finalURL) else {
+            reason = "b-bad-final"
+            await finish()
+            return
+        }
+        guard Net.isPlaylistHead(result.body) else {
+            reason = "b-bad-body"
+            await finish()
+            return
+        }
+        playlistBody = result.body
+        playlistFinalURL = result.finalURL
+        reason = "ok"
+        await finish()
+    }
+
+    /// The load's single exit: harvest, tear down, and
+    /// resume exactly once with the accumulated outcome.
+    /// The finished flag is set before the first await,
+    /// so racing exits (a poll, the watchdog, a delegate
+    /// failure) can never resume twice.
+    private func finish() async {
+        guard !finished else { return }
+        finished = true
+        phase = 4
+        watchdogTask?.cancel()
+        watchdogTask = nil
+        // The harvest is awaited, but BOUNDED (gate
+        // fixes, rounds 2-3): v1 awaited the whole-store
+        // harvest here, so whatever this load collected
+        // was in the shared jar before the outcome
+        // resumed — the ordering the caller's legacy
+        // fallback and the next resolve rely on. Round 2
+        // made it fire-and-forget so a stuck cookie store
+        // could not hold the backstop's exit — but that
+        // broke the ordering (the harvest could land
+        // mid-chain in another resolve, and the fallback
+        // could run cookieless where v1 was primed). The
+        // bound restores the ordering in the normal case
+        // and keeps the no-hang guarantee: 2 s at most,
+        // then the exit proceeds and the harvest lands
+        // whenever it lands (a late write to the jar is
+        // idempotent). (Stage B's own pre-reveal harvest
+        // stays awaited unbounded — the shaped fetch
+        // depends on it, and the backstop bounds its
+        // stall.)
+        if let webView {
+            await harvestBounded(from: webView)
+        }
+        webView?.stopLoading()
+        webView?.removeFromSuperview()
+        webView = nil
+        let outcome = WebFetcher.VidSnapHopOutcome(
+            body: playlistBody, finalURL: playlistFinalURL, stage: stage,
+            aStatus: aStatus, aFinalHost: aFinalHost, aBodyClass: aBodyClass,
+            bStatus: bStatus, bFinalHost: bFinalHost, bBodyClass: bBodyClass,
+            reason: reason)
+        continuation?.resume(returning: outcome)
+        continuation = nil
+    }
+
+    /// Races the cookie harvest against a 2 s bound
+    /// (gate fix, round 3): whichever side finishes first
+    /// releases the wait through the class-state helper,
+    /// so the arbitration carries no captured locals and
+    /// the continuation resumes exactly once. The losing
+    /// side is harmless either way — a late harvest only
+    /// writes the shared jar, a late timer finds the wait
+    /// already released.
+    private func harvestBounded(from webView: WKWebView) async {
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            harvestWaitContinuation = cont
+            harvestWaitDone = false
+            Task { @MainActor in
+                await self.harvestCookies(from: webView)
+                self.releaseHarvestWait()
+            }
+            Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 2_000_000_000)
+                self.releaseHarvestWait()
+            }
+        }
+    }
+
+    private func releaseHarvestWait() {
+        guard !harvestWaitDone else { return }
+        harvestWaitDone = true
+        harvestWaitContinuation?.resume()
+        harvestWaitContinuation = nil
+    }
+
+    /// Identical to WebFetcher's harvest: cookies the
+    /// WebKit stack collected ride the shared jar, so the
+    /// lanes and Net.session see them too.
+    private func harvestCookies(from webView: WKWebView) async {
+        let cookies = await webView.configuration.websiteDataStore.httpCookieStore.allCookies()
+        for cookie in cookies {
+            HTTPCookieStorage.shared.setCookie(cookie)
+        }
     }
 }
 

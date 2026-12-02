@@ -13,11 +13,32 @@ struct InstalledPlugin: Identifiable {
     var id: String { manifest.id }
 }
 
+/// iOS port of the tvOS 1.3.8 precedent (1.22.33): a plugins.json
+/// entry may carry a `relayBase` — the server relay's base the
+/// apps reach it through. Decoded separately from the manifest
+/// text so the shared PluginManifest grows no relay field.
+private struct RelayBaseEntry: Decodable {
+    let id: String
+    let relayBase: String?
+}
+
+private struct RelayBaseFile: Decodable {
+    let plugins: [RelayBaseEntry]
+}
+
 /// Owns plugin sources, the on-disk scripts, sync, the adult gate and
 /// the active-plugin selection.
 @MainActor
 final class PluginManager: ObservableObject {
-    static let defaultSourceURL = "https://raw.githubusercontent.com/zjoenguyenz/jtv-source/main/plugins.json"
+    static let defaultSourceURL = "http://wallydata.duckdns.org:8080/jtv-test/plugins.json"
+
+    /// GitHub mirror of the same feed — the automatic fallback tier
+    /// (Option C, bản chuẩn): when the server fetch of the default
+    /// source fails, syncAll retries once against this URL with the
+    /// unmodified syncSource and owns the result under the server
+    /// source's URL, so a dead server degrades to the pre-server
+    /// GitHub behaviour instead of the bundled floor alone.
+    static let githubFallbackSourceURL = "https://raw.githubusercontent.com/zjoenguyenz/jtv-source/main/plugins.json"
 
     static let adultPluginIds: Set<String> = [
         "missav", "123av", "avdbapi", "sextop1", "sextop2", "topxx",
@@ -58,10 +79,50 @@ final class PluginManager: ObservableObject {
         static let manifests = "jtv_installed_manifests"
         static let manifestSources = "jtv_installed_manifest_sources"
         static let disabled = "jtv_disabled_plugin_ids"
+        static let relayPath = "jtv_relay_path"
     }
 
     private var engines: [String: PluginEngine] = [:]
     private let enginesLock = NSLock()
+
+    // MARK: - Server relay (vid-snap detour, 1.22.33)
+
+    /// Captures the relay's token path from a plugins.json
+    /// payload (a sync response or the bundled floor — the
+    /// tvOS floor-introduction precedent). Only the PATH is
+    /// kept: the host in the feed value is stale by years (it
+    /// names the retired PC relay), while the path carries
+    /// the live token — and the value is never logged for
+    /// exactly that reason. The relay base itself is rebuilt
+    /// from the feed's own host name at use time
+    /// (vidSnapRelayBase), so a server migration that
+    /// repoints the name moves the relay with the feed.
+    nonisolated static func captureRelayPath(from data: Data) {
+        guard let file = try? JSONDecoder().decode(RelayBaseFile.self, from: data),
+              let raw = file.plugins.first(where: { !($0.relayBase ?? "").isEmpty })?.relayBase,
+              let path = URL(string: raw)?.path, path.hasPrefix("/r/")
+        else { return }
+        let defaults = UserDefaults.standard
+        if defaults.string(forKey: Keys.relayPath) != path {
+            defaults.set(path, forKey: Keys.relayPath)
+        }
+    }
+
+    /// The server relay base for the vid-snap detour: the
+    /// DuckDNS NAME of this build's feed host — never an IP,
+    /// never the feed value's stale host — at the relay's
+    /// port, with the token path captured from the feed.
+    /// Nil when no path is captured or the feed is not the
+    /// server name: the detour then skips the relay attempt
+    /// entirely (witness reason `unconfigured`).
+    nonisolated static func vidSnapRelayBase() -> String? {
+        guard let path = UserDefaults.standard.string(forKey: Keys.relayPath),
+              path.hasPrefix("/r/"),
+              let host = URL(string: defaultSourceURL)?.host,
+              host == "wallydata.duckdns.org"
+        else { return nil }
+        return "http://\(host):8797\(path)"
+    }
 
     // MARK: - Storage locations
 
@@ -140,6 +201,13 @@ final class PluginManager: ObservableObject {
             let file = try? JSONDecoder().decode(PluginManifestFile.self, from: data)
         else { return }
 
+        // The floor introduces the relay path only until a
+        // sync has captured one (DESIGN §4.1): a synced path
+        // is the source of truth and the stale floor value
+        // must never overwrite it at the next launch.
+        if UserDefaults.standard.string(forKey: Keys.relayPath) == nil {
+            Self.captureRelayPath(from: data)
+        }
         var changed = false
         for entry in file.plugins where !entry.id.isEmpty {
             let dest = scriptFileURL(for: entry.id)
@@ -341,18 +409,48 @@ final class PluginManager: ObservableObject {
                 anyChanged = anyChanged || synced.changed
                 authoritative[source.url] = synced.remoteIds
             } catch {
-                DiagLog.log("sync", "source failed host=\(URL(string: source.url)?.host ?? "?") error=\((error as NSError).domain)#\((error as NSError).code)")
-                if (error as? URLError)?.code == .badServerResponse {
-                    // 404/403 from the raw host — for the owner's own
-                    // repo this almost always means it is still private.
-                    errors.append("Chưa tải được danh sách nguồn — kho nguồn đang để riêng tư hoặc link chưa đúng. Các nguồn đã cài vẫn chạy bình thường.")
-                } else {
-                    errors.append(error.localizedDescription)
+                // Two-tier fallback (Option C, bản chuẩn): only the
+                // default source is server-primary. If its fetch
+                // failed, retry ONCE against the GitHub mirror with
+                // the unmodified syncSource; on success the result is
+                // merged under the server source's URL — entries the
+                // GitHub fetch freshly delivered (stamped with the
+                // GitHub URL) are re-stamped to source.url, entries
+                // carrying an older stamp pass through unchanged —
+                // and the GitHub id set becomes this source's
+                // authoritative set. If the fallback also throws,
+                // the ordinary failure path below runs unchanged.
+                var fallbackMerged = false
+                if source.url == Self.defaultSourceURL {
+                    DiagLog.log("sync", "fallback source=github")
+                    if let fb = try? await syncSource(urlString: Self.githubFallbackSourceURL) {
+                        let restamped = fb.plugins.map { plugin -> InstalledPlugin in
+                            guard plugin.sourceURL == Self.githubFallbackSourceURL else { return plugin }
+                            var owned = plugin
+                            owned.sourceURL = source.url
+                            return owned
+                        }
+                        newInstalled.append(contentsOf: restamped)
+                        newSources.append(PluginSource(url: source.url, pluginIds: restamped.map { $0.id }))
+                        anyChanged = anyChanged || fb.changed
+                        authoritative[source.url] = fb.remoteIds
+                        fallbackMerged = true
+                    }
                 }
-                // Keep previously installed plugins from this source.
-                let kept = installed.filter { $0.sourceURL == source.url }
-                newInstalled.append(contentsOf: kept)
-                newSources.append(source)
+                if !fallbackMerged {
+                    DiagLog.log("sync", "source failed host=\(URL(string: source.url)?.host ?? "?") error=\((error as NSError).domain)#\((error as NSError).code)")
+                    if (error as? URLError)?.code == .badServerResponse {
+                        // 404/403 from the raw host — for the owner's own
+                        // repo this almost always means it is still private.
+                        errors.append("Chưa tải được danh sách nguồn — kho nguồn đang để riêng tư hoặc link chưa đúng. Các nguồn đã cài vẫn chạy bình thường.")
+                    } else {
+                        errors.append(error.localizedDescription)
+                    }
+                    // Keep previously installed plugins from this source.
+                    let kept = installed.filter { $0.sourceURL == source.url }
+                    newInstalled.append(contentsOf: kept)
+                    newSources.append(source)
+                }
             }
         }
 
@@ -437,6 +535,7 @@ final class PluginManager: ObservableObject {
         let text = Self.unwrapped(try await Net.fetchText(urlString))
         guard let data = text.data(using: .utf8) else { throw URLError(.cannotDecodeContentData) }
         let file = try JSONDecoder().decode(PluginManifestFile.self, from: data)
+        Self.captureRelayPath(from: data)
         let remoteIds = Set(file.plugins.map { $0.id })
 
         var result: [InstalledPlugin] = []
