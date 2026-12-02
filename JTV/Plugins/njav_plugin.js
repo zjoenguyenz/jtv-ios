@@ -12,7 +12,7 @@ function getManifest() {
     return JSON.stringify({
         "id": "njav",
         "name": "NJAV",
-        "version": "1.0.8",
+        "version": "1.0.9",
         "baseUrl": "https://www.njav.com",
         "referrer": "https://www.njav.com/",
         "iconUrl": "https://www.njav.com/favicon.ico",
@@ -75,9 +75,31 @@ function getFilterConfig() {
 // URL GENERATION
 // =============================================================================
 
+// Requested-page stash for list/search pagination (L-T39/FL-489
+// fix, following the hentaihub precedent): getUrlList/getUrlSearch
+// receive the requested page (filters.page); parseListResponse
+// does not. The apps adopt the reported pagination.currentPage as
+// their own page counter (CategoryView / TVBrowseView:
+// page = result.pagination.currentPage after every fetch), so it
+// must be the page that was actually requested -- the in-markup
+// scrape in parseListResponse misreads the current pagination
+// markup (measured 2026-11-25: pages 1/2/3 report 1/1/1), which
+// makes the apps re-fetch the same pages forever and stalls
+// lists at ~40-50 items. The engine serializes each JS call
+// per plugin, but the getUrl* -> fetch -> parse cycle is not
+// atomic (the fetch runs between engine calls); the pairing is
+// reliable because every list/search flow in the apps is
+// single-flight per surface (the views' isLoadingMore guards;
+// home requests page 1 only; the actor merge paginates per
+// plugin in lockstep), and this same stash pattern is
+// device-proven in hentaihub; 0 = no stash (the scrape remains
+// the fallback).
+var _njavRequestedPage = 0;
+
 function getUrlList(slug, filtersJson) {
     var filters = JSON.parse(filtersJson || "{}");
     var page = filters.page || 1;
+    _njavRequestedPage = parseInt(page) || 1;
     var baseUrl = "https://www.njav.com";
 
     var path = (slug || "en/new-release/").trim();
@@ -124,6 +146,7 @@ function getUrlList(slug, filtersJson) {
 function getUrlSearch(keyword, filtersJson) {
     var filters = JSON.parse(filtersJson || "{}");
     var page = filters.page || 1;
+    _njavRequestedPage = parseInt(page) || 1;
     var url = "https://www.njav.com/en/search/?keyword=" + encodeURIComponent(keyword);
     if (page > 1) {
         url += "&page=" + page;
@@ -363,6 +386,11 @@ function parseListResponse(html) {
             if (pn > totalPages) totalPages = pn;
         }
     }
+
+    // L-T39/FL-489: report the requested page from the stash when
+    // one exists; the markup scrape above stays as the fallback.
+    // (The return below already floors totalPages at currentPage.)
+    if (_njavRequestedPage > 0) currentPage = _njavRequestedPage;
 
     return JSON.stringify({
         items: movies,
