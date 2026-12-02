@@ -572,6 +572,24 @@ final class MovieService: ObservableObject {
             throw error
         }
         var lastEmbedURL = target
+        // The vid-snap lane's Origin loan (1.22.31): the
+        // detour's acceptance branch sets Origin in
+        // currentHeaders for exactly ONE parse — the parse
+        // of the accepted playlist, whose route handling
+        // (the video branch's header fill above all) is
+        // the loan's consumer. This flag tracks the loan;
+        // the next hop-follow restores whatever the loan
+        // overwrote before fetching (see the follow
+        // block), so the loaned Origin can never ride a
+        // later hop of this resolve — and a value of the
+        // chain's own that the loan replaced is put back,
+        // not deleted.
+        var detourOriginPending = false
+        // The value the loan overwrote at acceptance
+        // (nil when currentHeaders carried no Origin of
+        // its own): the restore puts it back, or removes
+        // the key when there was none.
+        var detourOriginPrevious: String?
         // Fetch-spec (1.22.25): the signature of the last
         // followed SPEC step — the consecutive-identical-spec
         // loop guard's memory (DESIGN §3.5). Legacy steps never
@@ -649,6 +667,32 @@ final class MovieService: ObservableObject {
                 currentHeaders = (await defaultHeaders(for: pluginId)).merging(step.headers) { _, new in new }
             }
             do {
+                // The lane Origin's one-parse loan ends
+                // here (1.22.31): the parse above had its
+                // chance to terminate the chain with it;
+                // if the chain hops again, the loaned
+                // Origin does not ride this hop. When the
+                // step above carried no headers of its own,
+                // the map still holds the loan, so what it
+                // overwrote is restored — the chain's own
+                // prior value put back, or the key removed
+                // when there was none. (When the step DID
+                // carry headers, the merge above already
+                // rebuilt currentHeaders from them: that
+                // map stands untouched — an Origin in it
+                // is the step's own, not the loan — and
+                // only the flag and the saved value clear.)
+                if detourOriginPending {
+                    if step.headers.isEmpty {
+                        if let previous = detourOriginPrevious {
+                            currentHeaders["Origin"] = previous
+                        } else {
+                            currentHeaders.removeValue(forKey: "Origin")
+                        }
+                    }
+                    detourOriginPending = false
+                    detourOriginPrevious = nil
+                }
                 // Fetch-spec dispatch (1.22.25, DESIGN §3.2/§4.3):
                 // a step carrying any spec field is fetched per
                 // its spec (method / body / content-type resolved
@@ -703,11 +747,104 @@ final class MovieService: ObservableObject {
                     lastSpecSignature = signature
                     DiagLog.log("resolve", "spec plugin=\(pluginId) hop=\(hopIndex + 1) method=\(wantsPost ? "POST" : "GET") host=\(URL(string: currentURL)?.host ?? "?") refetch=\(step.refetch ? 1 : 0)")
                 }
-                if wantsPost {
-                    payload = try await Net.fetchTextPOST(currentURL, body: specBody,
-                                                          headers: currentHeaders, contentType: specMime)
-                } else {
-                    payload = try await Net.fetchText(currentURL, headers: currentHeaders)
+                // JavSnap /v/ detour (1.22.30, revised
+                // 1.22.31, FL-612): the /v/<token> hop's gate
+                // refuses the app's URLSession stack outright,
+                // so a plain GET hop to exactly that URL shape
+                // is obtained with a player-shaped request
+                // instead (WebFetcher.fetchVidSnapPlaylist,
+                // DESIGN build-12231 §3): stage A fetch()es
+                // the hop from the embed page's own JS context
+                // in a WebView — WebKit is expected to present
+                // the Origin the o-* tier keys on, and the
+                // tier's CORS answer is the evidence the result
+                // will be readable (both are stage A's device
+                // witness, DESIGN §3A); stage B,
+                // if A is unavailable or rejected, learns the
+                // o-* URL from a navigation and fetches it
+                // via URLSession with that Origin. On success
+                // the detour returns the playlist body AND the
+                // o-* URL the chain actually reached, and
+                // currentURL moves to it: the next parse (the
+                // plugin's playlist branch) then terminates
+                // the chain at the o-* URL, exactly as if
+                // URLSession had followed the redirect itself
+                // — the loader never re-fetches /v/ at
+                // materialize. Acceptance requires all three
+                // of: the plugin's own playlist anchor, a
+                // final URL inside the vid-snap family, and a
+                // final URL that is no longer the /v/ hop
+                // itself; any other outcome (refusal page,
+                // empty body, foreign redirect, a playlist
+                // still served at the /v/ URL) falls through
+                // to the legacy fetch below, which throws
+                // today's error and ends the chain exactly as
+                // today. Every attempt logs its full witness
+                // fields (stage, per-stage status / final
+                // host / body class, reason code — DESIGN
+                // §6): v1's bare "rejected" could not
+                // separate its hypotheses, and that witness
+                // failure is not repeated. Spec-carrying and
+                // POST hops never take the detour.
+                var detourHandled = false
+                if !wantsPost, !isSpec,
+                   let hopURL = URL(string: currentURL),
+                   Net.isVidSnapPlayerHop(hopURL) {
+                    let embedPageURL = URL(string: target).flatMap { Net.isVidSnapHost($0) ? $0 : nil }
+                    let outcome = await WebFetcher.fetchVidSnapPlaylist(embedPageURL: embedPageURL, hopURL: hopURL, headers: currentHeaders)
+                    if let body = outcome.body, let finalURL = outcome.finalURL,
+                       Net.isVidSnapHost(finalURL),
+                       !Net.isVidSnapPlayerHop(finalURL),
+                       Net.isPlaylistHead(body) {
+                        DiagLog.log("resolve", "vidsnap-webview hop=\(hopIndex + 1) outcome=ok \(outcome.witnessFields) final-host=\(finalURL.host ?? "?") bytes=\(body.utf8.count)")
+                        payload = body
+                        currentURL = finalURL.absoluteString
+                        // The chain reached the o-* URL, not
+                        // the spent token URL: a later
+                        // last-resort embed fallback must open
+                        // what the chain actually reached
+                        // (gate fix, round 1).
+                        lastEmbedURL = currentURL
+                        // The o-* tier keys EVERY tier on
+                        // this Origin (DESIGN build-12231
+                        // §2/§5): it rides the stream
+                        // headers from here — the shipped
+                        // plugin's parse 3 returns no
+                        // headers of its own (the verified
+                        // condition DESIGN §5.1 rests on),
+                        // so the video branch below fills
+                        // the stream's headers from
+                        // currentHeaders, and the
+                        // materialize + flatten fetches send
+                        // it. Set only inside this acceptance
+                        // branch, for this family alone, and
+                        // loaned for one parse only: the
+                        // next hop-follow restores whatever
+                        // it overwrote (see
+                        // detourOriginPending), so no later
+                        // hop of this resolve — and no other
+                        // chain, ever — can observe it. Any
+                        // Origin the chain itself carried is
+                        // saved first, so the restore puts
+                        // the chain's own value back rather
+                        // than deleting it.
+                        if let origin = Net.originHeader(for: hopURL) {
+                            detourOriginPrevious = currentHeaders["Origin"]
+                            currentHeaders["Origin"] = origin
+                            detourOriginPending = true
+                        }
+                        detourHandled = true
+                    } else {
+                        DiagLog.log("resolve", "vidsnap-webview hop=\(hopIndex + 1) outcome=rejected \(outcome.witnessFields)")
+                    }
+                }
+                if !detourHandled {
+                    if wantsPost {
+                        payload = try await Net.fetchTextPOST(currentURL, body: specBody,
+                                                              headers: currentHeaders, contentType: specMime)
+                    } else {
+                        payload = try await Net.fetchText(currentURL, headers: currentHeaders)
+                    }
                 }
             } catch {
                 // L-16: a hop fetch that throws used to kill
