@@ -6,7 +6,7 @@ function getManifest() {
     return JSON.stringify({
         "id": "123av",
         "name": "123AV",
-        "version": "1.0.7",
+        "version": "1.0.9",
         "baseUrl": "https://123av.com",
         "referrer": "https://123av.com/",
         "iconUrl": "https://123av.com/assets/123av/favicon.png",
@@ -66,9 +66,31 @@ function getFilterConfig() {
 // URL GENERATION
 // =============================================================================
 
+// Requested-page stash for list/search pagination (L-T39/FL-489
+// fix, following the hentaihub precedent): getUrlList/getUrlSearch
+// receive the requested page (filters.page); parseListResponse
+// does not. The apps adopt the reported pagination.currentPage as
+// their own page counter (CategoryView / TVBrowseView:
+// page = result.pagination.currentPage after every fetch), so it
+// must be the page that was actually requested -- the in-markup
+// scrape in parseListResponse misreads the current pagination
+// markup (measured 2026-11-25: pages 1/2/3 report 1/1/1), which
+// makes the apps re-fetch the same pages forever and stalls
+// lists at ~40-50 items. The engine serializes each JS call
+// per plugin, but the getUrl* -> fetch -> parse cycle is not
+// atomic (the fetch runs between engine calls); the pairing is
+// reliable because every list/search flow in the apps is
+// single-flight per surface (the views' isLoadingMore guards;
+// home requests page 1 only; the actor merge paginates per
+// plugin in lockstep), and this same stash pattern is
+// device-proven in hentaihub; 0 = no stash (the scrape remains
+// the fallback).
+var _av123RequestedPage = 0;
+
 function getUrlList(slug, filtersJson) {
     var filters = JSON.parse(filtersJson || "{}");
     var page = filters.page || 1;
+    _av123RequestedPage = parseInt(page) || 1;
     var baseUrl = "https://123av.com";
     
     var path = slug || "en/new";
@@ -94,26 +116,29 @@ function getUrlList(slug, filtersJson) {
     if (filters.sort && filters.sort !== 'new') {
         url += "&sort=" + filters.sort;
     }
-    
-    return url;
+
+    return relayWrap123av(url, "desk", "https://123av.com/");
 }
 
 function getUrlSearch(keyword, filtersJson) {
     var filters = JSON.parse(filtersJson || "{}");
     var page = filters.page || 1;
-    return "https://123av.com/en/search?keyword=" + encodeURIComponent(keyword) + "&page=" + page;
+    _av123RequestedPage = parseInt(page) || 1;
+    return relayWrap123av("https://123av.com/en/search?keyword=" + encodeURIComponent(keyword) + "&page=" + page, "desk", "https://123av.com/");
 }
 
 function getUrlDetail(slug) {
-    if (slug.indexOf("http") === 0) return slug;
-    if (slug.indexOf("en/v/") === 0) return "https://123av.com/" + slug;
-    if (slug.indexOf("/en/v/") === 0) return "https://123av.com" + slug;
-    if (slug.indexOf("v/") === 0) return "https://123av.com/en/" + slug;
-    if (slug.indexOf("/v/") === 0) return "https://123av.com/en" + slug;
-    return "https://123av.com/en/v/" + slug;
+    var url;
+    if (slug.indexOf("http") === 0) url = slug;
+    else if (slug.indexOf("en/v/") === 0) url = "https://123av.com/" + slug;
+    else if (slug.indexOf("/en/v/") === 0) url = "https://123av.com" + slug;
+    else if (slug.indexOf("v/") === 0) url = "https://123av.com/en/" + slug;
+    else if (slug.indexOf("/v/") === 0) url = "https://123av.com/en" + slug;
+    else url = "https://123av.com/en/v/" + slug;
+    return relayWrap123av(url, "desk", "https://123av.com/");
 }
 
-function getUrlCategories() { return "https://123av.com/en/genres"; }
+function getUrlCategories() { return relayWrap123av("https://123av.com/en/genres", "desk", "https://123av.com/"); }
 function getUrlCountries() { return ""; }
 function getUrlYears() { return ""; }
 
@@ -284,6 +309,11 @@ function parseListResponse(html) {
         }
     }
     
+    // L-T39/FL-489: report the requested page from the stash when
+    // one exists; the markup scrape above stays as the fallback.
+    // (The return below already floors totalPages at currentPage.)
+    if (_av123RequestedPage > 0) currentPage = _av123RequestedPage;
+
     return JSON.stringify({
         items: movies,
         pagination: {
@@ -414,7 +444,11 @@ function parseMovieDetail(htmlContent) {
 // =============================================================================
 // The embed page is a static shell whose only job is to run one module
 // script. That script's entire resolve logic, ported here as text parsing:
-// extract the id via /e/([a-z0-9_]+), GET <embed-origin>/stream?id=<id>
+// extract the id via /e/([a-z0-9_]+)/i, GET <embed-origin>/stream?id=<id>
+// (1.0.8 fix: embed ids are MIXED case — 8W30XN, KLKXQV — and the
+// pre-1.0.8 pattern had no /i flag, so it truncated 8W30XN to "8"
+// and missed all-caps ids entirely; the /stream hop then 404'd on a
+// wrong id. Hop 2's id pattern already carried /i.)
 // (forwarding any query params present on the embed URL), play
 // resp.media.stream. No token, no signing, no cookies.
 // The stream CDN gates on Referer == the embed page URL, on playlist AND
@@ -424,8 +458,64 @@ function parseMovieDetail(htmlContent) {
 var APP_UA_123AV = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1";
 var DESKTOP_UA_123AV = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
 
+// =============================================================================
+// RELAY MODE (1.0.8) — home-PC relay for the hops the devices cannot
+// complete themselves (proven 2026-11-23: the iPhone is refused with
+// HTTP 404 at the /stream hop and the Apple TV gets no answer from
+// 123av.com at all, while the owner's PC on the same LAN completes
+// the whole chain). When the app injects the global JTV_RELAY_123AV
+// (a base like "http://192.168.68.59:8797/r/<token>", sourced from
+// the "relayBase" field of this plugin's plugins.json entry), every
+// 123av.com page URL built above and the /stream hop below are
+// routed through the relay, which fetches upstream from the home IP
+// and returns the body verbatim. Playlists/segments are NOT routed:
+// the stream CDN answers the devices directly (Referer-gated only).
+// When the global is absent or empty, every function below returns
+// exactly what 1.0.7 returned — direct behaviour is unchanged.
+// =============================================================================
+
+function relayBase123av() {
+    try {
+        if (typeof JTV_RELAY_123AV === "string" && JTV_RELAY_123AV) {
+            return JTV_RELAY_123AV.replace(/\/+$/, "");
+        }
+    } catch (e) { }
+    return "";
+}
+
+// Mirrors the relay service's own allowlist: 123av.com pages, plus
+// any host's /stream or /e/ path (embed hosts rotate, so the host
+// cannot be pinned). Anything else is never wrapped.
+function relayEligible123av(url) {
+    if (!url) return false;
+    if (url === "https://123av.com" || url.indexOf("https://123av.com/") === 0) return true;
+    var m = url.match(/^https?:\/\/[^\/]+(\/[^?#]*)/);
+    var path = m ? m[1] : "";
+    return path === "/stream" || path.indexOf("/e/") === 0;
+}
+
+function relayWrap123av(url, ua, ref) {
+    var base = relayBase123av();
+    if (!base || !relayEligible123av(url)) return url;
+    var out = base + "/fetch?u=" + encodeURIComponent(url) + "&ua=" + (ua || "desk");
+    if (ref) out += "&ref=" + encodeURIComponent(ref);
+    return out;
+}
+
+// Inverse of relayWrap123av for URLs this plugin produced: the app
+// hands parse functions the URL it fetched, which in relay mode is
+// the relay URL — the resolve logic below keys on the REAL target
+// (embed origin + id), so unwrap before use.
+function relayUnwrap123av(url) {
+    var base = relayBase123av();
+    if (!base || !url || url.indexOf(base) !== 0) return url || "";
+    var m = url.match(/[?&]u=([^&]+)/);
+    if (!m) return url;
+    try { return decodeURIComponent(m[1]); } catch (e) { return url; }
+}
+
 function parse123avResolve(htmlContent, pageUrl) {
-    var url = pageUrl || "";
+    var url = relayUnwrap123av(pageUrl || "");
     var text = htmlContent || "";
 
     // Hop 2 — the /stream JSON payload: terminal result.
@@ -473,7 +563,7 @@ function parse123avResolve(htmlContent, pageUrl) {
 
     // Hop 1 — the embed page: build the /stream hop, mirroring the embed
     // module script (id from the path; query params forwarded).
-    var embedM = url.match(/\/e\/([a-z0-9_]+)/);
+    var embedM = url.match(/\/e\/([a-z0-9_]+)/i);
     if (embedM) {
         var originParts = url.match(/^(https?:\/\/[^\/]+)/i);
         var origin = originParts ? originParts[1] : "";
@@ -487,6 +577,11 @@ function parse123avResolve(htmlContent, pageUrl) {
             var qs = url.substring(qIdx + 1);
             streamUrl += "&" + qs;
         }
+        // Relay mode: the /stream hop is the one the devices are
+        // refused on — carry it via the home-PC relay, with the
+        // embed page URL as the upstream Referer, byte-for-byte
+        // as built above (query included). No-op when relay is off.
+        streamUrl = relayWrap123av(streamUrl, "app", url);
         return JSON.stringify({
             url: streamUrl,
             isEmbed: true,
@@ -505,9 +600,10 @@ function parseEmbedResponse(htmlContent, pageUrl) {
     if (resolved) return resolved;
     // Unrecognised shape: keep the pre-rescue behaviour — return the
     // pageUrl as is, marked as an Embed, so the app's EmbedSniffer can
-    // automatically load and intercept the m3u8 stream.
+    // automatically load and intercept the m3u8 stream. In relay
+    // mode the sniffer needs the REAL embed page, not the relay URL.
     return JSON.stringify({
-        url: pageUrl,
+        url: relayUnwrap123av(pageUrl),
         isEmbed: true,
         headers: {
             "User-Agent": DESKTOP_UA_123AV,
