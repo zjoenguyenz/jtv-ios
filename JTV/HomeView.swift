@@ -9,6 +9,7 @@ struct HomeView: View {
     // continue-watching slot exists, never to subscribe Home to
     // every history save.
     @Environment(\.watchHistoryStore) private var historyStore
+    @Environment(\.displayScale) private var displayScale  // claude/opt-5
     /// I-4 fix round: bumped by HomeHistoryEmptinessSensor ONLY
     /// when continue-watching flips empty <-> non-empty. Reading
     /// it in `content` makes that flip (and nothing else from
@@ -348,7 +349,8 @@ struct HomeView: View {
                     // FL-488: the batch came from ONE list fetch,
                     // so every movie carries the same serving
                     // page — its Referer rides the prefetch.
-                    ImageCacheManager.shared.prefetch(urlStrings: movies.map(\.posterUrl), headers: movies.first?.imageHeaders ?? [:])
+                    ImageCacheManager.shared.prefetch(urlStrings: movies.map(\.posterUrl), headers: movies.first?.imageHeaders ?? [:],
+                                                      target: MovieCard.railTarget(scale: displayScale))
                 }
             }
         }
@@ -365,6 +367,7 @@ struct HomeView: View {
 /// progress save (every 5 s during playback) now re-renders
 /// this row instead of the whole Home screen with its rails.
 private struct HomeContinueWatchingRow: View {
+    @Environment(\.displayScale) private var displayScale  // claude/opt-5
     @EnvironmentObject private var history: WatchHistoryManager
 
     var body: some View {
@@ -389,7 +392,8 @@ private struct HomeContinueWatchingRow: View {
         NavigationLink(value: AppRoute.movie(MovieRoute(pluginId: record.pluginId, movie: record.movie, autoResume: true))) {
             VStack(alignment: .leading, spacing: 7) {
                 ZStack(alignment: .bottomLeading) {
-                    CachedAsyncImage(urlString: record.movie.displayBackdrop, headers: record.movie.imageHeaders)
+                    CachedAsyncImage(urlString: record.movie.displayBackdrop, headers: record.movie.imageHeaders,
+                                     target: .slot(CGSize(width: 210, height: 118), scale: displayScale))
                         .frame(width: 210, height: 118)
                         .clipped()
                     LinearGradient(colors: [.clear, .black.opacity(0.65)], startPoint: .center, endPoint: .bottom)

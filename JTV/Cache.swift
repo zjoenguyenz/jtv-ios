@@ -1,6 +1,7 @@
 import Foundation
 import SwiftUI
 import UIKit
+import ImageIO
 import WebKit
 import CryptoKit
 
@@ -643,7 +644,7 @@ final class ImageCacheManager: @unchecked Sendable {
     /// guarded by `lock` like inFlight. At most
     /// `prefetchWorkers` prefetch loads run at once (the tvOS
     /// bound); visible-card loads via loadImage are not counted.
-    private var prefetchQueue: [(urlString: String, headers: [String: String], key: String)] = []
+    private var prefetchQueue: [(urlString: String, headers: [String: String], key: String, target: ImageDecodeTarget?)] = []
     private var prefetchActive = 0
     private static let prefetchWorkers = 3
     private let lock = NSLock()
@@ -725,12 +726,76 @@ final class ImageCacheManager: @unchecked Sendable {
         return url + "|" + suffix
     }
 
-    func cachedImage(for urlString: String, headers: [String: String] = [:]) -> UIImage? {
-        cache.object(forKey: key(for: urlString, headers: headers) as NSString)
+    /// claude/opt-5: decoded-cache key for a size-bounded load.
+    /// `target == nil` is the pre-existing key, byte-for-byte —
+    /// every call site that passes no target is unchanged. A
+    /// bounded load adds "|t<w>x<h><mode>" so a bounded decode
+    /// never replaces the full decode a manga page or a detail
+    /// backdrop expects.
+    private func memoryKey(_ base: String, _ target: ImageDecodeTarget?) -> String {
+        guard let target else { return base }
+        return base + "|t\(target.width)x\(target.height)" + (target.fill ? "f" : "t")
     }
 
-    func loadImage(urlString: String, headers: [String: String] = [:]) async -> UIImage? {
-        let k = key(for: urlString, headers: headers)
+    /// claude/opt-5: bounded ImageIO decode. Reads the source's
+    /// pixel size first, then decodes to the smallest size that
+    /// still COVERS the target (aspect-fill: the larger of the two
+    /// ratios; aspect-fit: the smaller) — never below what the slot
+    /// paints, never above the source (no upscaling). Aspect ratio
+    /// is preserved by construction. Decoded immediately, on the
+    /// calling background task, not at first draw on the main
+    /// thread. Returns nil when ImageIO cannot read the size or
+    /// make the thumbnail; the caller then takes the pre-existing
+    /// UIImage(data:) path, so nothing that loaded before can stop
+    /// loading.
+    private static func boundedDecode(_ data: Data, target: ImageDecodeTarget) -> UIImage? {
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+              let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+              var sw = (props[kCGImagePropertyPixelWidth] as? NSNumber)?.doubleValue,
+              var sh = (props[kCGImagePropertyPixelHeight] as? NSNumber)?.doubleValue,
+              sw > 0, sh > 0
+        else { return nil }
+        // EXIF orientations 5–8 are rotated 90°: the thumbnail
+        // (WithTransform) comes out with width/height swapped.
+        if let o = (props[kCGImagePropertyOrientation] as? NSNumber)?.intValue, o >= 5 {
+            swap(&sw, &sh)
+        }
+        let rw = Double(target.width) / sw, rh = Double(target.height) / sh
+        let ratio = min(1, target.fill ? max(rw, rh) : min(rw, rh))
+        let maxPixel = Int((max(sw, sh) * ratio).rounded(.up))
+        guard maxPixel > 0 else { return nil }
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxPixel,
+            kCGImageSourceShouldCacheImmediately: true
+        ]
+        guard let cg = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
+        else { return nil }
+        return UIImage(cgImage: cg)
+    }
+
+    /// Decode for the memory tier: bounded when a target was asked
+    /// for (fallback: the old path), else exactly the old path.
+    private func decodeForCache(_ data: Data, target: ImageDecodeTarget?) -> UIImage? {
+        if let target, let bounded = Self.boundedDecode(data, target: target) {
+            return bounded
+        }
+        guard let image = UIImage(data: data) else { return nil }
+        return capped(image)
+    }
+
+    func cachedImage(for urlString: String, headers: [String: String] = [:], target: ImageDecodeTarget? = nil) -> UIImage? {
+        cache.object(forKey: memoryKey(key(for: urlString, headers: headers), target) as NSString)
+    }
+
+    func loadImage(urlString: String, headers: [String: String] = [:], target: ImageDecodeTarget? = nil) async -> UIImage? {
+        // `baseKey` is the pre-existing key: the disk file name and
+        // the failure memo stay keyed by it (one download serves
+        // every size); only the memory tier and the in-flight
+        // table use `k`, which equals baseKey when target is nil.
+        let baseKey = key(for: urlString, headers: headers)
+        let k = memoryKey(baseKey, target)
         if let hit = cache.object(forKey: k as NSString) { return hit }
         guard let url = URL(string: urlString) else { return nil }
 
@@ -753,18 +818,16 @@ final class ImageCacheManager: @unchecked Sendable {
                     self.lock.withLock { self.inFlight[k] = nil }
                 }
                 // Disk tier first: decode + promote to memory.
-                let disk = self.diskURL(for: k)
-                if let data = try? Data(contentsOf: disk), let image = UIImage(data: data) {
-                    let cappedImage = self.capped(image)
-                    self.cache.setObject(cappedImage, forKey: k as NSString, cost: self.decodedCost(cappedImage))
-                    return cappedImage
+                let disk = self.diskURL(for: baseKey)
+                if let data = try? Data(contentsOf: disk), let image = self.decodeForCache(data, target: target) {
+                    self.cache.setObject(image, forKey: k as NSString, cost: self.decodedCost(image))
+                    return image
                 }
-                guard let data = await self.fetchBytesWithFallback(url: url, headers: headers, cacheKey: k),
-                      let image = UIImage(data: data) else { return nil }
+                guard let data = await self.fetchBytesWithFallback(url: url, headers: headers, cacheKey: baseKey),
+                      let image = self.decodeForCache(data, target: target) else { return nil }
                 try? data.write(to: disk, options: .atomic)
-                let cappedImage = self.capped(image)
-                self.cache.setObject(cappedImage, forKey: k as NSString, cost: self.decodedCost(cappedImage))
-                return cappedImage
+                self.cache.setObject(image, forKey: k as NSString, cost: self.decodedCost(image))
+                return image
             }
             inFlight[k] = created
             return created
@@ -867,7 +930,7 @@ final class ImageCacheManager: @unchecked Sendable {
     /// Warms memory/disk for images about to be scrolled into
     /// (rails after a section lands, the manga reader's next
     /// pages). Deduped against the cache and in-flight loads.
-    func prefetch(urlStrings: [String], headers: [String: String] = [:]) {
+    func prefetch(urlStrings: [String], headers: [String: String] = [:], target: ImageDecodeTarget? = nil) {
         // I-5 (AUDIT-IOS): the same URLs as before (first 60 of
         // each call, already-cached ones skipped) now go through
         // a pending queue drained by at most `prefetchWorkers`
@@ -878,13 +941,13 @@ final class ImageCacheManager: @unchecked Sendable {
         // order) so the latest caller — e.g. the manga reader's
         // next pages — is not stuck behind older Home rails.
         lock.withLock {
-            var batch: [(urlString: String, headers: [String: String], key: String)] = []
+            var batch: [(urlString: String, headers: [String: String], key: String, target: ImageDecodeTarget?)] = []
             var batchKeys = Set<String>()
             for urlString in urlStrings.prefix(60) {
-                let k = key(for: urlString, headers: headers)
+                let k = memoryKey(key(for: urlString, headers: headers), target)
                 if cache.object(forKey: k as NSString) != nil { continue }
                 if !batchKeys.insert(k).inserted { continue }
-                batch.append((urlString, headers, k))
+                batch.append((urlString, headers, k, target))
             }
             guard !batch.isEmpty else { return }
             prefetchQueue.removeAll { batchKeys.contains($0.key) }
@@ -901,7 +964,7 @@ final class ImageCacheManager: @unchecked Sendable {
     /// loadImage's own in-flight dedupe would have joined them.
     private func pumpPrefetch() {
         while true {
-            let item: (urlString: String, headers: [String: String], key: String)? = lock.withLock {
+            let item: (urlString: String, headers: [String: String], key: String, target: ImageDecodeTarget?)? = lock.withLock {
                 while prefetchActive < Self.prefetchWorkers, !prefetchQueue.isEmpty {
                     let next = prefetchQueue.removeFirst()
                     if cache.object(forKey: next.key as NSString) != nil { continue }
@@ -913,7 +976,7 @@ final class ImageCacheManager: @unchecked Sendable {
             }
             guard let item else { return }
             Task {
-                _ = await self.loadImage(urlString: item.urlString, headers: item.headers)
+                _ = await self.loadImage(urlString: item.urlString, headers: item.headers, target: item.target)
                 self.lock.withLock { self.prefetchActive -= 1 }
                 self.pumpPrefetch()
             }
@@ -946,9 +1009,21 @@ struct CachedAsyncImage: View {
     let urlString: String
     var headers: [String: String] = [:]
     var contentMode: ContentMode = .fill
+    /// claude/opt-5: decode bound (nil = the pre-existing full
+    /// decode). Poster/thumbnail cards pass their slot size.
+    var target: ImageDecodeTarget? = nil
 
     @State private var image: UIImage?
     @State private var failed = false
+
+    /// claude/opt-5 (item 1): what paints NOW — the loaded bitmap,
+    /// else a warm memory-cache hit read synchronously during the
+    /// render, so a card scrolled back into view paints its poster
+    /// in its first frame instead of one frame of spinner while
+    /// .task hops in. Same cache entry the task would read.
+    private var shown: UIImage? {
+        image ?? ImageCacheManager.shared.cachedImage(for: urlString, headers: headers, target: target)
+    }
 
     /// v1.22.15 (F-1): the task identity MUST match
     /// ImageCacheManager.key(for:headers:) — the URL alone
@@ -965,7 +1040,7 @@ struct CachedAsyncImage: View {
 
     var body: some View {
         ZStack {
-            if let image {
+            if let image = shown {
                 Image(uiImage: image)
                     .resizable()
                     .aspectRatio(contentMode: contentMode)
@@ -982,14 +1057,17 @@ struct CachedAsyncImage: View {
                     .overlay { ProgressView().tint(.white.opacity(0.5)) }
             }
         }
-        .task(id: identity) {
+        // claude/opt-5: the target is part of the task identity, so
+        // a slot that resizes (a grid cell's first layout pass)
+        // reloads at its real size.
+        .task(id: identity + (target.map { "|\($0.width)x\($0.height)" } ?? "")) {
             image = nil
             failed = false
-            if let cached = ImageCacheManager.shared.cachedImage(for: urlString, headers: headers) {
+            if let cached = ImageCacheManager.shared.cachedImage(for: urlString, headers: headers, target: target) {
                 image = cached
                 return
             }
-            let loaded = await ImageCacheManager.shared.loadImage(urlString: urlString, headers: headers)
+            let loaded = await ImageCacheManager.shared.loadImage(urlString: urlString, headers: headers, target: target)
             if let loaded { image = loaded } else { failed = true }
         }
     }
@@ -1008,5 +1086,33 @@ enum Haptics {
 
     static func success() {
         UINotificationFeedbackGenerator().notificationOccurred(.success)
+    }
+}
+
+
+/// claude/opt-5: the pixel slot a bounded image decode must cover.
+/// Built from a view's point size × display scale and rounded UP
+/// to a coarse ladder, so near-identical slots share one cache
+/// entry and the decode is never smaller than the slot.
+struct ImageDecodeTarget: Hashable, Sendable {
+    let width: Int
+    let height: Int
+    let fill: Bool
+
+    static let ladder = [120, 240, 360, 480, 720, 960, 1440, 2048]
+
+    static func rung(_ px: CGFloat) -> Int {
+        let p = Int(px.rounded(.up))
+        for b in ladder where p <= b { return b }
+        return p
+    }
+
+    /// nil for a zero-size slot (a GeometryReader's first pass):
+    /// that load takes the pre-existing path and the real size
+    /// reloads it via the task identity.
+    static func slot(_ size: CGSize, scale: CGFloat, fill: Bool = true) -> ImageDecodeTarget? {
+        guard size.width > 0, size.height > 0, scale > 0 else { return nil }
+        return ImageDecodeTarget(width: rung(size.width * scale),
+                                 height: rung(size.height * scale), fill: fill)
     }
 }
