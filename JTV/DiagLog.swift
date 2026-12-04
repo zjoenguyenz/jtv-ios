@@ -1,4 +1,5 @@
 import Foundation
+import os
 import UIKit
 
 /// In-app diagnostic log (LOG RETRIEVAL LAW, owner order
@@ -92,11 +93,22 @@ final class DiagLog: @unchecked Sendable {
             "JTV diagnostic log",
             "Exported: \(exportedAt)",
             "App: JTV \(version) (\(build))",
-            "System: iOS \(UIDevice.current.systemVersion) on \(Self.deviceModel)",
+            "System: iOS \(Self.systemVersion) on \(Self.deviceModel)",
             "Lines: \(snapshot.count) (oldest first, times are local)",
             "---",
         ]
         return (header + snapshot).joined(separator: "\n") + "\n"
+    }
+
+    /// claude/opt: the OS version without UIDevice (main-actor in
+    /// Swift 6; export() runs off the main actor). Same text as
+    /// UIDevice.systemVersion: "major.minor", plus ".patch" when
+    /// the patch is not 0.
+    private static var systemVersion: String {
+        let v = ProcessInfo.processInfo.operatingSystemVersion
+        return v.patchVersion == 0
+            ? "\(v.majorVersion).\(v.minorVersion)"
+            : "\(v.majorVersion).\(v.minorVersion).\(v.patchVersion)"
     }
 
     /// Hardware identifier (e.g. "iPhone17,2") — more useful in
@@ -144,5 +156,54 @@ final class DiagLog: @unchecked Sendable {
             return String(urlString[..<colon]) + ":…"
         }
         return "…"
+    }
+}
+
+// MARK: - Measurement lines (claude/opt)
+
+/// Measurement lines for the optimisation rounds, written into the
+/// same ring buffer the diagnostic export already ships (LAN + QR),
+/// so a log the owner exports carries real on-device numbers. One
+/// "[perf] images …" line per 40 image loads that missed the memory
+/// cache: load time percentiles, disk-tier vs network split, and the
+/// memory headroom the OS reports before jetsam
+/// (os_proc_available_memory). Nothing else changes; no timer, no
+/// per-image line.
+final class PerfStats: @unchecked Sendable {
+    static let shared = PerfStats()
+    private static let window = 40
+    private let lock = NSLock()
+    private var samples: [Int] = []
+    private var disk = 0
+    private var net = 0
+
+    private init() {}
+
+    static func imageLoaded(since start: DispatchTime, fromDisk: Bool) {
+        let ms = Int((DispatchTime.now().uptimeNanoseconds &- start.uptimeNanoseconds) / 1_000_000)
+        shared.add(ms, fromDisk: fromDisk)
+    }
+
+    private func add(_ ms: Int, fromDisk: Bool) {
+        let line: String? = lock.withLock {
+            samples.append(ms)
+            if fromDisk { disk += 1 } else { net += 1 }
+            guard samples.count >= Self.window else { return nil }
+            let s = samples.sorted()
+            let p50 = s[s.count / 2]
+            let p90 = s[min(s.count - 1, (s.count * 9) / 10)]
+            let text = "images n=\(s.count) p50=\(p50)ms p90=\(p90)ms max=\(s[s.count - 1])ms disk=\(disk) net=\(net)"
+            samples.removeAll(keepingCapacity: true)
+            disk = 0
+            net = 0
+            return text
+        }
+        if let line { DiagLog.log("perf", line + " " + Self.memoryLine()) }
+    }
+
+    /// Memory the app may still allocate before the OS terminates
+    /// it, in MB.
+    static func memoryLine() -> String {
+        "availMem=\(os_proc_available_memory() / 1_048_576)MB"
     }
 }

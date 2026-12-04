@@ -9,6 +9,7 @@ import SwiftUI
 struct TorrentTabView: View {
     @EnvironmentObject private var plugins: PluginManager
     @EnvironmentObject private var service: MovieService
+    @Environment(\.displayScale) private var displayScale  // claude/opt-5
 
     private let pluginId = "torrenthub"
 
@@ -207,7 +208,8 @@ struct TorrentTabView: View {
                     // carries the same serving page — its
                     // Referer rides the prefetch, exactly as
                     // HomeView's section prefetch does.
-                    ImageCacheManager.shared.prefetch(urlStrings: items.map(\.posterUrl), headers: items.first?.imageHeaders ?? [:])
+                    ImageCacheManager.shared.prefetch(urlStrings: items.map(\.posterUrl), headers: items.first?.imageHeaders ?? [:],
+                                                      target: MovieCard.railTarget(scale: displayScale))
                 }
             }
         }

@@ -61,11 +61,20 @@ struct Badge: View {
 struct MovieCard: View {
     let movie: Movie
     var width: CGFloat = 118
+    @Environment(\.displayScale) private var displayScale
+
+    /// claude/opt-5: the decode target of a default-width rail card,
+    /// so a rail prefetch warms exactly the entry the card reads.
+    static func railTarget(scale: CGFloat) -> ImageDecodeTarget? {
+        .slot(CGSize(width: 118, height: 118 * 1.5), scale: scale)
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             ZStack(alignment: .topLeading) {
-                CachedAsyncImage(urlString: movie.posterUrl, headers: movie.imageHeaders)
+                CachedAsyncImage(urlString: movie.posterUrl, headers: movie.imageHeaders,
+                                 target: .slot(CGSize(width: width, height: width * 1.5),
+                                               scale: displayScale))
                     .frame(width: width, height: width * 1.5)
                     .clipped()
 
@@ -117,12 +126,25 @@ struct MovieCard: View {
 /// Grid cell variant used inside LazyVGrid (fills the column width).
 struct MovieGridCell: View {
     let movie: Movie
+    @Environment(\.displayScale) private var displayScale
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             GeometryReader { geo in
                 ZStack(alignment: .topLeading) {
-                    CachedAsyncImage(urlString: movie.posterUrl, headers: movie.imageHeaders)
+                    // claude/opt-5: a zero-width first layout pass paints
+                    // nothing either way; it starts no load, so no
+                    // full-size decode is spent on a slot of size 0.
+                    Group {
+                        if let target = ImageDecodeTarget.slot(
+                               CGSize(width: geo.size.width, height: geo.size.width * 1.5),
+                               scale: displayScale) {
+                            CachedAsyncImage(urlString: movie.posterUrl, headers: movie.imageHeaders,
+                                             target: target)
+                        } else {
+                            Color.clear
+                        }
+                    }
                         .frame(width: geo.size.width, height: geo.size.width * 1.5)
                         .clipped()
                     if !movie.quality.isEmpty {

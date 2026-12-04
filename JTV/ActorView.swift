@@ -49,6 +49,7 @@ extension ActorFilmRow: Identifiable {
 }
 
 struct ActorView: View {
+    @Environment(\.displayScale) private var displayScale  // claude/opt-5
     let pluginId: String
     let name: String
     let route: String
@@ -404,7 +405,8 @@ struct ActorView: View {
             }
         } label: {
             HStack(alignment: .center, spacing: 12) {
-                CachedAsyncImage(urlString: movie.posterUrl, headers: movie.imageHeaders)
+                CachedAsyncImage(urlString: movie.posterUrl, headers: movie.imageHeaders,
+                                 target: .slot(CGSize(width: 54, height: 72), scale: displayScale))
                     .frame(width: 54, height: 72)
                     .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
                 VStack(alignment: .leading, spacing: 5) {
@@ -790,14 +792,14 @@ private struct IOSPreviewHost: UIViewRepresentable {
             }
             let center = NotificationCenter.default
             notificationTokens.append(center.addObserver(
-                forName: .AVPlayerItemDidPlayToEndTime, object: item, queue: .main
+                forName: AVPlayerItem.didPlayToEndTimeNotification, object: item, queue: .main
             ) { [weak self] _ in
                 Task { @MainActor [weak self] in
                     self?.retire(reason: "ended")
                 }
             })
             notificationTokens.append(center.addObserver(
-                forName: .AVPlayerItemFailedToPlayToEndTime, object: item, queue: .main
+                forName: AVPlayerItem.failedToPlayToEndTimeNotification, object: item, queue: .main
             ) { [weak self] _ in
                 Task { @MainActor [weak self] in
                     self?.retire(reason: "play-failed")

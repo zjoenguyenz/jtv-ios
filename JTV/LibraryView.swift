@@ -54,6 +54,7 @@ struct LibraryView: View {
 // MARK: - History (continue watching)
 
 struct HistoryView: View {
+    @Environment(\.displayScale) private var displayScale  // claude/opt-5
     @EnvironmentObject private var history: WatchHistoryManager
     @EnvironmentObject private var presenter: PlaybackPresenter
 
@@ -98,7 +99,8 @@ struct HistoryView: View {
 
     private func historyRow(_ record: HistoryRecord) -> some View {
         HStack(spacing: 13) {
-            CachedAsyncImage(urlString: record.movie.posterUrl, headers: record.movie.imageHeaders)
+            CachedAsyncImage(urlString: record.movie.posterUrl, headers: record.movie.imageHeaders,
+                             target: .slot(CGSize(width: 54, height: 80), scale: displayScale))
                 .frame(width: 54, height: 80)
                 .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                 .overlay(
