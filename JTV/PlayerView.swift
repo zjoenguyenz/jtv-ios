@@ -1203,7 +1203,10 @@ final class PlayerSurfaceViewController: UIViewController {
         setupRemoteCommands()
 
         uiTimer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
-            self?.refreshUI()
+            // claude/opt: Timer fires on the main run loop; assumeIsolated states it (Swift 6).
+            MainActor.assumeIsolated {
+                self?.refreshUI()
+            }
         }
     }
 
@@ -1871,8 +1874,14 @@ final class PlayerSurfaceViewController: UIViewController {
             guard let self, let positionEvent = event as? MPChangePlaybackPositionCommandEvent,
                   let player = self.player else { return .commandFailed }
             player.seek(to: CMTime(seconds: positionEvent.positionTime, preferredTimescale: 600)) { [weak self] _ in
-                guard let self, !self.userPaused else { return }
-                self.player?.play()
+                // claude/opt: AVPlayer does not promise the seek
+                // completion's queue; userPaused/player are
+                // main-actor state, so the check-and-play hops to
+                // the main actor (Swift 6 race warning).
+                Task { @MainActor [weak self] in
+                    guard let self, !self.userPaused else { return }
+                    self.player?.play()
+                }
             }
             return .success
         }))
@@ -1911,9 +1920,12 @@ final class PlayerSurfaceViewController: UIViewController {
     private func scheduleControlsHide() {
         hideTimer?.invalidate()
         hideTimer = Timer.scheduledTimer(withTimeInterval: 3.5, repeats: false) { [weak self] _ in
-            guard let self, self.player?.timeControlStatus == .playing else { return }
-            self.controlsVisible = false
-            UIView.animate(withDuration: 0.25) { self.controlsView.alpha = 0 }
+            // claude/opt: Timer fires on the main run loop; assumeIsolated states it (Swift 6).
+            MainActor.assumeIsolated {
+                guard let self, self.player?.timeControlStatus == .playing else { return }
+                self.controlsVisible = false
+                UIView.animate(withDuration: 0.25) { self.controlsView.alpha = 0 }
+            }
         }
     }
 
@@ -1943,8 +1955,12 @@ final class PlayerSurfaceViewController: UIViewController {
         // playing, so a skip superseded by another seek does not
         // play from the wrong place.
         player.seek(to: CMTime(seconds: target, preferredTimescale: 600)) { [weak self] finished in
-            guard let self, finished, !self.userPaused else { return }
-            self.player?.play()
+            // claude/opt: seek completions hop to the main actor
+            // before touching userPaused/player (Swift 6 race).
+            Task { @MainActor [weak self] in
+                guard let self, finished, !self.userPaused else { return }
+                self.player?.play()
+            }
         }
         scheduleControlsHide()
     }
@@ -1958,8 +1974,11 @@ final class PlayerSurfaceViewController: UIViewController {
         isScrubbing = false
         guard let player else { return }
         player.seek(to: CMTime(seconds: Double(slider.value), preferredTimescale: 600)) { [weak self] _ in
-            guard let self, !self.userPaused else { return }
-            self.player?.play()
+            // claude/opt: same main-actor hop as the other seeks.
+            Task { @MainActor [weak self] in
+                guard let self, !self.userPaused else { return }
+                self.player?.play()
+            }
         }
         scheduleControlsHide()
     }

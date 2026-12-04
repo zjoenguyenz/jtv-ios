@@ -232,6 +232,9 @@ struct KSVideoPlayerSurface: UIViewControllerRepresentable {
         PlaybackAudioScope.surfaceDidDismantle()  // I-1: after the stop
     }
 
+    // claude/opt: created in makeCoordinator and used from
+    // dismantleUIViewController — both main-actor (Swift 6).
+    @MainActor
     final class Coordinator {
         let onProgress: (Double, Double) -> Void
         let onExit: (Double, Double) -> Void
@@ -447,7 +450,10 @@ final class KSPlayerSurfaceViewController: UIViewController, KSPlayerLayerDelega
         setupRemoteCommands()
 
         uiTimer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
-            self?.refreshUI()
+            // claude/opt: Timer fires on the main run loop; assumeIsolated states it (Swift 6).
+            MainActor.assumeIsolated {
+                self?.refreshUI()
+            }
         }
     }
 
@@ -524,7 +530,10 @@ final class KSPlayerSurfaceViewController: UIViewController, KSPlayerLayerDelega
 
         lastAdvanceAt = Date()
         let ticker = Timer(timeInterval: 1.0, repeats: true) { [weak self] _ in
-            self?.checkFreeze()
+            // claude/opt: Timer fires on the main run loop; assumeIsolated states it (Swift 6).
+            MainActor.assumeIsolated {
+                self?.checkFreeze()
+            }
         }
         RunLoop.main.add(ticker, forMode: .common)
         freezeTimer = ticker
@@ -1355,9 +1364,12 @@ final class KSPlayerSurfaceViewController: UIViewController, KSPlayerLayerDelega
     private func scheduleControlsHide() {
         hideTimer?.invalidate()
         hideTimer = Timer.scheduledTimer(withTimeInterval: 3.5, repeats: false) { [weak self] _ in
-            guard let self, self.playerLayer?.player.isPlaying == true else { return }
-            self.controlsVisible = false
-            UIView.animate(withDuration: 0.25) { self.controlsView.alpha = 0 }
+            // claude/opt: Timer fires on the main run loop; assumeIsolated states it (Swift 6).
+            MainActor.assumeIsolated {
+                guard let self, self.playerLayer?.player.isPlaying == true else { return }
+                self.controlsVisible = false
+                UIView.animate(withDuration: 0.25) { self.controlsView.alpha = 0 }
+            }
         }
     }
 
