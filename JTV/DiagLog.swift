@@ -1,4 +1,5 @@
 import Foundation
+import os
 import UIKit
 
 /// In-app diagnostic log (LOG RETRIEVAL LAW, owner order
@@ -144,5 +145,54 @@ final class DiagLog: @unchecked Sendable {
             return String(urlString[..<colon]) + ":…"
         }
         return "…"
+    }
+}
+
+// MARK: - Measurement lines (claude/opt)
+
+/// Measurement lines for the optimisation rounds, written into the
+/// same ring buffer the diagnostic export already ships (LAN + QR),
+/// so a log the owner exports carries real on-device numbers. One
+/// "[perf] images …" line per 40 image loads that missed the memory
+/// cache: load time percentiles, disk-tier vs network split, and the
+/// memory headroom the OS reports before jetsam
+/// (os_proc_available_memory). Nothing else changes; no timer, no
+/// per-image line.
+final class PerfStats: @unchecked Sendable {
+    static let shared = PerfStats()
+    private static let window = 40
+    private let lock = NSLock()
+    private var samples: [Int] = []
+    private var disk = 0
+    private var net = 0
+
+    private init() {}
+
+    static func imageLoaded(since start: DispatchTime, fromDisk: Bool) {
+        let ms = Int((DispatchTime.now().uptimeNanoseconds &- start.uptimeNanoseconds) / 1_000_000)
+        shared.add(ms, fromDisk: fromDisk)
+    }
+
+    private func add(_ ms: Int, fromDisk: Bool) {
+        let line: String? = lock.withLock {
+            samples.append(ms)
+            if fromDisk { disk += 1 } else { net += 1 }
+            guard samples.count >= Self.window else { return nil }
+            let s = samples.sorted()
+            let p50 = s[s.count / 2]
+            let p90 = s[min(s.count - 1, (s.count * 9) / 10)]
+            let text = "images n=\(s.count) p50=\(p50)ms p90=\(p90)ms max=\(s[s.count - 1])ms disk=\(disk) net=\(net)"
+            samples.removeAll(keepingCapacity: true)
+            disk = 0
+            net = 0
+            return text
+        }
+        if let line { DiagLog.log("perf", line + " " + Self.memoryLine()) }
+    }
+
+    /// Memory the app may still allocate before the OS terminates
+    /// it, in MB.
+    static func memoryLine() -> String {
+        "availMem=\(os_proc_available_memory() / 1_048_576)MB"
     }
 }

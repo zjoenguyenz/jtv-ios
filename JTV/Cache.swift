@@ -817,16 +817,19 @@ final class ImageCacheManager: @unchecked Sendable {
                 defer {
                     self.lock.withLock { self.inFlight[k] = nil }
                 }
+                let started = DispatchTime.now()  // claude/opt: PerfStats
                 // Disk tier first: decode + promote to memory.
                 let disk = self.diskURL(for: baseKey)
                 if let data = try? Data(contentsOf: disk), let image = self.decodeForCache(data, target: target) {
                     self.cache.setObject(image, forKey: k as NSString, cost: self.decodedCost(image))
+                    PerfStats.imageLoaded(since: started, fromDisk: true)
                     return image
                 }
                 guard let data = await self.fetchBytesWithFallback(url: url, headers: headers, cacheKey: baseKey),
                       let image = self.decodeForCache(data, target: target) else { return nil }
                 try? data.write(to: disk, options: .atomic)
                 self.cache.setObject(image, forKey: k as NSString, cost: self.decodedCost(image))
+                PerfStats.imageLoaded(since: started, fromDisk: false)
                 return image
             }
             inFlight[k] = created
