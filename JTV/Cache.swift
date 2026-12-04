@@ -1078,6 +1078,11 @@ struct CachedAsyncImage: View {
 
 // MARK: - Haptics
 
+/// claude/opt: UIKit feedback generators are main-actor; every
+/// caller is a SwiftUI view or button action (main actor), so the
+/// enum is too (clears 6 Swift 6 isolation warnings; same calls,
+/// same thread). iOS only — the tvOS copy is a no-op stub.
+@MainActor
 enum Haptics {
     static func tap() {
         UIImpactFeedbackGenerator(style: .light).impactOccurred()

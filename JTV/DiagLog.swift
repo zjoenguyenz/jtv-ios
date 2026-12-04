@@ -93,11 +93,22 @@ final class DiagLog: @unchecked Sendable {
             "JTV diagnostic log",
             "Exported: \(exportedAt)",
             "App: JTV \(version) (\(build))",
-            "System: iOS \(UIDevice.current.systemVersion) on \(Self.deviceModel)",
+            "System: iOS \(Self.systemVersion) on \(Self.deviceModel)",
             "Lines: \(snapshot.count) (oldest first, times are local)",
             "---",
         ]
         return (header + snapshot).joined(separator: "\n") + "\n"
+    }
+
+    /// claude/opt: the OS version without UIDevice (main-actor in
+    /// Swift 6; export() runs off the main actor). Same text as
+    /// UIDevice.systemVersion: "major.minor", plus ".patch" when
+    /// the patch is not 0.
+    private static var systemVersion: String {
+        let v = ProcessInfo.processInfo.operatingSystemVersion
+        return v.patchVersion == 0
+            ? "\(v.majorVersion).\(v.minorVersion)"
+            : "\(v.majorVersion).\(v.minorVersion).\(v.patchVersion)"
     }
 
     /// Hardware identifier (e.g. "iPhone17,2") — more useful in
