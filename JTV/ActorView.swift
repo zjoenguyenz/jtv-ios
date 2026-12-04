@@ -792,14 +792,14 @@ private struct IOSPreviewHost: UIViewRepresentable {
             }
             let center = NotificationCenter.default
             notificationTokens.append(center.addObserver(
-                forName: .AVPlayerItemDidPlayToEndTime, object: item, queue: .main
+                forName: AVPlayerItem.didPlayToEndTimeNotification, object: item, queue: .main
             ) { [weak self] _ in
                 Task { @MainActor [weak self] in
                     self?.retire(reason: "ended")
                 }
             })
             notificationTokens.append(center.addObserver(
-                forName: .AVPlayerItemFailedToPlayToEndTime, object: item, queue: .main
+                forName: AVPlayerItem.failedToPlayToEndTimeNotification, object: item, queue: .main
             ) { [weak self] _ in
                 Task { @MainActor [weak self] in
                     self?.retire(reason: "play-failed")

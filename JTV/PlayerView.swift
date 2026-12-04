@@ -473,7 +473,7 @@ struct VideoPlayerSurface: UIViewControllerRepresentable {
                 MainActor.assumeIsolated { self?.handleInterruption(typeValue: typeValue, optionsValue: optionsValue) }
             }
             itemEndObserver = NotificationCenter.default.addObserver(
-                forName: .AVPlayerItemDidPlayToEndTime, object: nil, queue: .main
+                forName: AVPlayerItem.didPlayToEndTimeNotification, object: nil, queue: .main
             ) { [weak self] notification in
                 let endedItemID = (notification.object as? AVPlayerItem).map(ObjectIdentifier.init)
                 MainActor.assumeIsolated { self?.handleItemEnded(endedItemID: endedItemID) }
